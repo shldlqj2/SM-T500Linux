@@ -1,0 +1,5 @@
+# earlyoom selects victims by process name. Keep the original preference
+# for Firefox and its content processes, and deprioritize core services
+# (including tailscaled for remote access and hermes for the 24/7 gateway).
+# Tuned for 2.68 GiB RAM + 3 GiB LZ4 ZRAM (~107 MiB RAM / ~154 MiB swap SIGTERM headroom).
+EARLYOOM_ARGS="-m 4 -s 5 -r 3600 --avoid '(^|/)(systemd|sshd|sshd-session|tailscaled|hermes|labwc|dockerd|containerd|NetworkManager|waybar|gta4l-touch-gestures|gta4l-touch-ges)$' --prefer '(^|/)(firefox-esr|Isolated Web Co|Web Content)$'"

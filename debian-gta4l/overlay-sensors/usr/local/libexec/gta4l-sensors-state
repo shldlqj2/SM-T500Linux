@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+source=/usr/share/qcom/sm6115/Samsung/gta4l
+state=/var/lib/gta4l-sensors
+if [ ! -s "$source/socinfo/soc_id" ] ||
+        [ "$(cat "$source/socinfo/soc_id")" != 444 ] ||
+        [ ! -s "$source/sensors/sns_reg_version" ] ||
+        [ ! -s "$source/sensors/sns_reg.conf" ]; then
+    echo "Sensor data must include the registry metadata and the SM-T500 SoC ID" >&2
+    exit 1
+fi
+# Seed only missing files so DSP-written calibration survives subsequent boots.
+cp -R --update=none "$source/." "$state/"

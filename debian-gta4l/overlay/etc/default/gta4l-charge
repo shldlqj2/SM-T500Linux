@@ -1,0 +1,6 @@
+# SM-T500 24/7 Home-Server Battery Passthrough Guard
+# Modes: auto (hysteresis START..STOP), passthrough (hold 0mA unless <= EMERGENCY), full (charge to 100%)
+GTA4L_CHARGE_MODE=auto
+GTA4L_CHARGE_START_PCT=50
+GTA4L_CHARGE_STOP_PCT=60
+GTA4L_CHARGE_EMERGENCY_PCT=15

@@ -1,0 +1,82 @@
+#!/bin/sh
+# gta4l-play: play a file/URL with mpv using Qualcomm Venus H.264/HEVC hardware decode.
+#
+# Usage:
+#   gta4l-play [--60] [URL|FILE] [extra mpv options...]
+#   gta4l-play                # no argument: plays the URL/path on the Wayland clipboard
+#
+#   --60   allow 60 fps H.264 streams first (default prefers <=30 fps, which the
+#          rotated labwc output can show without dropping frames)
+#
+# yt-dlp: Debian's packaged yt-dlp ages quickly against YouTube. If a newer one exists
+# at $GTA4L_YTDLP, ~/.local/bin/yt-dlp or /usr/local/bin/yt-dlp it is used instead.
+set -eu
+
+die() {
+    echo "gta4l-play: $*" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a gta4l-play "gta4l-play" "$*" 2>/dev/null || true
+    fi
+    exit 1
+}
+
+command -v mpv >/dev/null 2>&1 || die "mpv is not installed"
+
+fps_limit="[fps<=30]"
+if [ "${1:-}" = "--60" ]; then
+    fps_limit=""
+    shift
+fi
+
+case "${1:-}" in
+    -h|--help)
+        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+esac
+
+if [ $# -ge 1 ] && [ -n "$1" ] && [ "${1#-}" = "$1" ]; then
+    target=$1
+    shift
+else
+    # No target given (or only mpv options): take the URL/path from the clipboard.
+    command -v wl-paste >/dev/null 2>&1 || die "no argument and wl-paste (wl-clipboard) is not installed"
+    target=$(wl-paste --no-newline --type text 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    [ -n "$target" ] || die "no argument and the clipboard is empty"
+fi
+
+# Accept file:// URIs copied from file managers.
+case "$target" in
+    file://*) target=$(printf '%s' "${target#file://}" | sed 's/%20/ /g') ;;
+esac
+
+case "$target" in
+    http://*|https://*|ytdl://*|rtsp://*|rtmp://*) ;;
+    *) [ -e "$target" ] || die "not a URL or existing file: $target" ;;
+esac
+
+ytdl_path=""
+for c in "${GTA4L_YTDLP:-}" "$HOME/.local/bin/yt-dlp" /usr/local/bin/yt-dlp; do
+    if [ -n "$c" ] && [ -x "$c" ]; then
+        ytdl_path=$c
+        break
+    fi
+done
+
+# 1) H.264 720p-1080p at <=30 fps (shown without drops), 2) H.264 <=720p (60 fps-only
+# videos: 720p60 is lighter than 1080p60), 3) any H.264 <=1080p, 4) anything <=1080p.
+ytdl_format="bestvideo[vcodec^=avc1][height>=720][height<=1080]${fps_limit}+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=1080]+bestaudio/best[vcodec^=avc1][height<=1080]/bestvideo[height<=1080]+bestaudio/best"
+
+set -- \
+    --hwdec=v4l2m2m-copy \
+    --hwdec-codecs=h264,hevc \
+    --vo=gpu \
+    --gpu-context=wayland \
+    --ytdl-format="$ytdl_format" \
+    "$@"
+
+if [ -n "$ytdl_path" ]; then
+    set -- --script-opts-append=ytdl_hook-ytdl_path="$ytdl_path" "$@"
+fi
+
+exec mpv "$@" -- "$target"

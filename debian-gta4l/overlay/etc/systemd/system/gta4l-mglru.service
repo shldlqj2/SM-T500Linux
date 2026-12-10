@@ -1,0 +1,30 @@
+[Unit]
+Description=Configure MGLRU and ARM64 multi-size THP for GTA4L
+DefaultDependencies=no
+After=systemd-sysctl.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/sys/kernel/mm/lru_gen/enabled
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -ec '\
+  printf "7\\n" > /sys/kernel/mm/lru_gen/enabled; \
+  if [ -w /sys/kernel/mm/lru_gen/min_ttl_ms ]; then printf "1000\\n" > /sys/kernel/mm/lru_gen/min_ttl_ms; fi; \
+  thp=/sys/kernel/mm/transparent_hugepage; \
+  if [ -d "$thp" ]; then \
+    if [ -w "$thp/enabled" ]; then printf "madvise\\n" > "$thp/enabled"; fi; \
+    if [ -w "$thp/defrag" ]; then printf "defer+madvise\\n" > "$thp/defrag"; fi; \
+    for sz in 16kB 32kB 64kB 128kB 256kB; do \
+      if [ -w "$thp/hugepages-$sz/enabled" ]; then printf "always\\n" > "$thp/hugepages-$sz/enabled"; fi; \
+      if [ -w "$thp/hugepages-$sz/shmem_enabled" ]; then printf "within_size\\n" > "$thp/hugepages-$sz/shmem_enabled"; fi; \
+    done; \
+    for sz in 512kB 1024kB 2048kB; do \
+      if [ -w "$thp/hugepages-$sz/enabled" ]; then printf "madvise\\n" > "$thp/hugepages-$sz/enabled"; fi; \
+      if [ -w "$thp/hugepages-$sz/shmem_enabled" ]; then printf "advise\\n" > "$thp/hugepages-$sz/shmem_enabled"; fi; \
+    done; \
+  fi'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

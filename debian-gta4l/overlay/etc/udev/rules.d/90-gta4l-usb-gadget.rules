@@ -1,0 +1,2 @@
+# Re-run when the controller comes back after a USB role switch.
+ACTION=="add", SUBSYSTEM=="udc", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gta4l-usb-gadget.service"

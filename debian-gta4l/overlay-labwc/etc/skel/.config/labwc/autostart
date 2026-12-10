@@ -1,0 +1,14 @@
+#!/bin/sh
+# wlroots exposes the native portrait mode; Transform 90 puts power/volume buttons & camera on top.
+if wlr-randr | grep -q '^DSI-1 '; then
+    wlr-randr --output DSI-1 --transform 90 --scale 1.5
+fi
+
+dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP \
+    MOZ_ENABLE_WAYLAND ELECTRON_OZONE_PLATFORM_HINT XMODIFIERS QT_IM_MODULE
+fcitx5 -d &
+swaybg -c '#152031' &
+gta4l-osk init &
+gta4l-touch-gestures > "${XDG_RUNTIME_DIR:-/tmp}/gta4l-touch-gestures.log" 2>&1 &
+swayidle -w timeout 300 'gta4l-screen off' resume 'gta4l-screen on' &
+waybar &

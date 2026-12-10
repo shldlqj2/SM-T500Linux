@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+marker=/var/lib/gta4l-rootfs-resized
+exec 9>/run/lock/gta4l-resize-rootfs.lock
+flock 9
+[ ! -e "$marker" ] || exit 0
+
+root_src=$(findmnt -n -o SOURCE --mountpoint /)
+root_type=$(findmnt -n -o FSTYPE --mountpoint /)
+if [ "$root_type" != ext4 ] || [ ! -b "$root_src" ] ||
+        [ "$(lsblk -dn -o PARTLABEL "$root_src")" != userdata ]; then
+    echo "Root ($root_src, $root_type) is not an ext4 filesystem on PARTLABEL=userdata; skipping resize"
+    exit 0
+fi
+/usr/sbin/resize2fs "$root_src"
+touch "$marker"

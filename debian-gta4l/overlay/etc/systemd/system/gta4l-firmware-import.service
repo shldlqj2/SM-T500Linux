@@ -1,0 +1,14 @@
+[Unit]
+Description=Import missing Galaxy Tab A7 firmware from Android partitions
+DefaultDependencies=no
+After=systemd-remount-fs.service systemd-udevd.service
+Before=systemd-udev-trigger.service sysinit.target rmtfs.service tqftpserv.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/gta4l-firmware-import
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=sysinit.target

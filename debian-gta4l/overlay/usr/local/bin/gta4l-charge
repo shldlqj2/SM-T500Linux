@@ -1,0 +1,225 @@
+#!/bin/sh
+# SM-T500 24/7 home-server battery passthrough guard.
+#
+# Holds the battery between START and STOP percent by toggling the PMI632
+# charger through the pmi632_chg_wdog kernel parameter:
+#   charging_enabled=1 -> 0x1042=0x01 normal charging
+#   charging_enabled=0 -> 0x1042=0x00 passthrough (USB feeds VPH_PWR, ~0 mA battery)
+#
+# Usage: gta4l-charge status|apply|auto|passthrough|full|set START STOP
+set -eu
+export LC_ALL=C
+PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+# Paths may be overridden for offline testing only.
+CONFIG=${GTA4L_CHARGE_CONFIG:-/etc/default/gta4l-charge}
+KNOB=${GTA4L_CHARGE_KNOB:-/sys/module/pmi632_chg_wdog/parameters/charging_enabled}
+BATTERY=${GTA4L_CHARGE_BATTERY:-/sys/class/power_supply/qcom-qg-battery}
+ADC=${GTA4L_CHARGE_ADC:-/sys/devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:adc@3100/iio:device1}
+MISSING_STAMP=${GTA4L_CHARGE_MISSING_STAMP:-/run/gta4l-charge.knob-missing}
+TAG=gta4l-charge
+
+say() {
+    printf '%s\n' "$*"
+    logger -t "$TAG" -- "$*" 2>/dev/null || :
+}
+
+die() {
+    printf '%s: %s\n' "$TAG" "$*" >&2
+    exit 1
+}
+
+read_value() {
+    if [ -r "$1" ]; then
+        head -n 1 "$1" 2>/dev/null || :
+    fi
+}
+
+is_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 3 ]
+}
+
+config_value() {
+    # Parse KEY=VALUE without sourcing the file; strips quotes and comments.
+    [ -r "$CONFIG" ] || return 0
+    sed -n "s/^[[:space:]]*$1=[\"']\{0,1\}\([A-Za-z0-9_]*\)[\"']\{0,1\}[[:space:]]*\(#.*\)\{0,1\}\$/\1/p" "$CONFIG" | tail -n 1
+}
+
+load_config() {
+    MODE=$(config_value GTA4L_CHARGE_MODE)
+    START=$(config_value GTA4L_CHARGE_START_PCT)
+    STOP=$(config_value GTA4L_CHARGE_STOP_PCT)
+    EMERGENCY=$(config_value GTA4L_CHARGE_EMERGENCY_PCT)
+    case "$MODE" in
+        auto|passthrough|full) ;;
+        *) MODE=auto ;;
+    esac
+    is_uint "$START" || START=50
+    is_uint "$STOP" || STOP=60
+    is_uint "$EMERGENCY" || EMERGENCY=15
+    if [ "$START" -ge "$STOP" ] || [ "$STOP" -gt 100 ]; then
+        START=50
+        STOP=60
+    fi
+    [ "$EMERGENCY" -lt "$START" ] || EMERGENCY=15
+}
+
+save_config() {
+    # $1=mode $2=start $3=stop $4=emergency. Overwrite in place (no temp files).
+    printf '%s\n' \
+        '# SM-T500 24/7 Home-Server Battery Passthrough Guard' \
+        '# Modes: auto (hysteresis START..STOP), passthrough (hold 0mA unless <= EMERGENCY), full (charge to 100%)' \
+        "GTA4L_CHARGE_MODE=$1" \
+        "GTA4L_CHARGE_START_PCT=$2" \
+        "GTA4L_CHARGE_STOP_PCT=$3" \
+        "GTA4L_CHARGE_EMERGENCY_PCT=$4" > "$CONFIG"
+}
+
+# Prints 1 (charging), 0 (passthrough), or nothing if unknown/unavailable.
+knob_state() {
+    case "$(read_value "$KNOB")" in
+        1|Y|y|true|TRUE|True) printf 1 ;;
+        0|N|n|false|FALSE|False) printf 0 ;;
+    esac
+}
+
+knob_label() {
+    if [ ! -e "$KNOB" ]; then
+        printf 'unavailable'
+        return
+    fi
+    case "$(knob_state)" in
+        1) printf 'charging' ;;
+        0) printf 'passthrough' ;;
+        *) printf 'unknown (%s)' "$(read_value "$KNOB")" ;;
+    esac
+}
+
+set_knob() {
+    # $1=desired 0|1, $2=reason. Writes and logs only on an actual change.
+    current=$(knob_state)
+    [ "$current" = "$1" ] && return 0
+    if ! printf '%s\n' "$1" > "$KNOB" 2>/dev/null; then
+        die "failed to write $1 to $KNOB"
+    fi
+    after=$(knob_state)
+    [ "$after" = "$1" ] || die "wrote $1 to $KNOB but it reads back '${after:-?}'"
+    if [ "$1" = 1 ]; then
+        say "charging enabled (${current:-?} -> 1): $2"
+    else
+        say "passthrough enabled (${current:-?} -> 0): $2"
+    fi
+}
+
+cmd_apply() {
+    load_config
+    if [ ! -e "$KNOB" ]; then
+        if [ ! -e "$MISSING_STAMP" ]; then
+            say "kernel passthrough sysfs not available yet ($KNOB); nothing to do"
+            : > "$MISSING_STAMP" 2>/dev/null || :
+        fi
+        return 0
+    fi
+    cap=$(read_value "$BATTERY/capacity")
+    if ! is_uint "$cap" || [ "$cap" -gt 100 ]; then
+        # Unreadable capacity: never guess, leave hardware state alone.
+        return 0
+    fi
+    if [ "$cap" -le "$EMERGENCY" ]; then
+        set_knob 1 "capacity ${cap}% <= emergency ${EMERGENCY}% (mode $MODE)"
+        return 0
+    fi
+    case "$MODE" in
+        full)
+            set_knob 1 "mode full, capacity ${cap}%"
+            ;;
+        passthrough)
+            set_knob 0 "mode passthrough, capacity ${cap}%"
+            ;;
+        auto)
+            if [ "$cap" -ge "$STOP" ]; then
+                set_knob 0 "capacity ${cap}% >= stop ${STOP}%"
+            elif [ "$cap" -le "$START" ]; then
+                set_knob 1 "capacity ${cap}% <= start ${START}%"
+            fi
+            ;;
+    esac
+}
+
+scaled() {
+    # $1=raw $2=divisor $3=printf format $4=suffix
+    awk -v v="$1" -v d="$2" -v f="$3" -v s="$4" 'BEGIN {
+        if (v ~ /^-?[0-9]+$/) printf f "%s", v / d, s
+        else printf "unavailable"
+    }'
+}
+
+cmd_status() {
+    load_config
+    cap=$(read_value "$BATTERY/capacity")
+    printf '%-14s %s\n' 'Mode' "$MODE"
+    printf '%-14s %s%%..%s%% (emergency <= %s%%)\n' 'Thresholds' "$START" "$STOP" "$EMERGENCY"
+    if [ -e "$KNOB" ]; then
+        printf '%-14s %s\n' 'Kernel knob' "$(knob_label)"
+    else
+        printf '%-14s %s\n' 'Kernel knob' 'unsupported (awaiting kernel)'
+    fi
+    printf '%-14s %s\n' 'Battery' "${cap:-unavailable}${cap:+%}"
+    printf '%-14s %s\n' 'Status' "$(read_value "$BATTERY/status" | sed 's/^$/unavailable/')"
+    printf '%-14s %s\n' 'Voltage' "$(scaled "$(read_value "$BATTERY/voltage_now")" 1000000 '%.3f' ' V')"
+    printf '%-14s %s\n' 'Current' "$(scaled "$(read_value "$BATTERY/current_now")" 1000 '%+.0f' ' mA')"
+    printf '%-14s %s\n' 'VPH_PWR' "$(scaled "$(read_value "$ADC/in_voltage_vph_pwr_input")" 1000000 '%.3f' ' V')"
+    printf '%-14s %s\n' 'USB_IN' "$(scaled "$(read_value "$ADC/in_voltage_usb_in_v_div_16_input")" 1000000 '%.3f' ' V')"
+    printf '%-14s %s\n' 'Charger temp' "$(scaled "$(read_value "$ADC/in_temp_chg_temp_input")" 1000 '%.1f' ' C')"
+}
+
+require_root() {
+    [ "$(id -u)" -eq 0 ] || die "'$1' changes $CONFIG and the charger; run it with sudo"
+}
+
+cmd_mode() {
+    require_root "$1"
+    load_config
+    save_config "$1" "$START" "$STOP" "$EMERGENCY"
+    say "mode set to $1 (${START}%..${STOP}%)"
+    cmd_apply
+    cmd_status
+}
+
+cmd_set() {
+    require_root set
+    [ $# -eq 2 ] || die 'usage: gta4l-charge set START_PCT STOP_PCT'
+    is_uint "$1" && is_uint "$2" || die 'START and STOP must be integers'
+    [ "$1" -ge 20 ] && [ "$1" -lt "$2" ] && [ "$2" -le 95 ] ||
+        die 'require 20 <= START < STOP <= 95'
+    load_config
+    [ "$EMERGENCY" -lt "$1" ] || EMERGENCY=15
+    save_config auto "$1" "$2" "$EMERGENCY"
+    say "mode set to auto (${1}%..${2}%)"
+    cmd_apply
+    cmd_status
+}
+
+usage() {
+    cat <<'EOF'
+Usage: gta4l-charge COMMAND
+  status              show mode, thresholds, charger and battery readings
+  apply               enforce the configured mode once (run by gta4l-charge-guard.timer)
+  auto                hold charge between START and STOP percent (default 50..60)
+  passthrough         keep the charger off (USB powers the system) unless at emergency level
+  full                charge normally to 100%
+  set START STOP      set auto thresholds (20 <= START < STOP <= 95) and switch to auto
+EOF
+}
+
+case "${1:-status}" in
+    status) cmd_status ;;
+    apply) cmd_apply ;;
+    auto|passthrough|full) cmd_mode "$1" ;;
+    set) shift; cmd_set "$@" ;;
+    -h|--help|help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

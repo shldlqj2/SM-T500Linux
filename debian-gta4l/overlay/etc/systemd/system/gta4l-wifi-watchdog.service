@@ -1,0 +1,10 @@
+[Unit]
+Description=SM-T500 Wi-Fi gateway connectivity watchdog
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gta4l-wifi-watchdog check
+Nice=10
+AllowedCPUs=0-3

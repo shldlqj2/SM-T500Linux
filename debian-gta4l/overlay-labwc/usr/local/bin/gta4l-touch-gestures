@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Lightweight evdev multi-touch gesture & right-click daemon for SM-T500."""
+
+import glob
+import json
+import math
+import os
+import select
+import subprocess
+import sys
+import time
+
+import evdev
+from evdev import ecodes
+
+DEFAULT_CONFIG = {
+    "device_match": ["Himax", "Novatek", "Touchscreen"],
+    "transform": 90,
+    "tap_max_ms": 450,
+    "tap_max_move": 0.06,
+    "long_press_ms": 600,
+    "long_press_max_move": 0.025,
+    "swipe_min_dist": 0.08,
+    "edge_bottom_start_y": 0.93,
+    "edge_swipe_min_dist": 0.09,
+    "edge_swipe_max_ms": 700,
+    "cooldown_ms": 250,
+    "gestures": {
+        "1_long_press": "right_click",
+        "2_tap": "right_click",
+        "3_tap": "gta4l-osk toggle",
+        "3_swipe_up": "sh -c 'pgrep -u \"$(id -u)\" -x fuzzel >/dev/null && pkill -u \"$(id -u)\" -x fuzzel || exec fuzzel'",
+        "3_swipe_down": "gta4l-osk hide-or-iconify",
+        "3_swipe_right": "wtype -M alt -k Tab -m alt",
+        "3_swipe_left": "wtype -M alt -M shift -k Tab -m shift -m alt",
+        "edge_bottom_up": "gta4l-osk show",
+    },
+}
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    paths = [
+        os.path.expanduser("~/.config/gta4l-touch-gestures.json"),
+        "/etc/skel/.config/gta4l-touch-gestures.json",
+    ]
+    for p in paths:
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    user_cfg = json.load(f)
+                for k, v in user_cfg.items():
+                    if k == "gestures" and isinstance(v, dict):
+                        cfg["gestures"].update(v)
+                    else:
+                        cfg[k] = v
+                log(f"Loaded config from {p}")
+                break
+            except Exception as e:
+                log(f"Config error in {p}: {e}")
+    return cfg
+
+
+def create_virtual_pointer():
+    try:
+        caps = {
+            ecodes.EV_KEY: [ecodes.BTN_LEFT, ecodes.BTN_RIGHT, ecodes.BTN_MIDDLE],
+            ecodes.EV_ABS: [
+                (ecodes.ABS_X, evdev.AbsInfo(value=0, min=0, max=10000, fuzz=0, flat=0, resolution=0)),
+                (ecodes.ABS_Y, evdev.AbsInfo(value=0, min=0, max=10000, fuzz=0, flat=0, resolution=0)),
+            ],
+        }
+        ui = evdev.UInput(caps, name="SM-T500 Virtual Pointer")
+        log("Created uinput virtual absolute pointer (enables right-click + wl_seat pointer)")
+        return ui
+    except Exception as e:
+        log(f"Virtual pointer unavailable ({e}); right-click disabled")
+        return None
+
+
+def send_right_click(vptr, sx: float, sy: float) -> None:
+    if vptr is None:
+        log("Right-click skipped: no virtual pointer")
+        return
+    ax = max(0, min(10000, int(round(sx * 10000))))
+    ay = max(0, min(10000, int(round(sy * 10000))))
+    log(f"Right-click at screen=({sx:.2f},{sy:.2f}) abs=({ax},{ay})")
+    vptr.write(ecodes.EV_ABS, ecodes.ABS_X, ax)
+    vptr.write(ecodes.EV_ABS, ecodes.ABS_Y, ay)
+    vptr.syn()
+    time.sleep(0.02)
+    vptr.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, 1)
+    vptr.syn()
+    time.sleep(0.03)
+    vptr.write(ecodes.EV_KEY, ecodes.BTN_RIGHT, 0)
+    vptr.syn()
+
+
+def is_osk_visible() -> bool:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    state_file = os.path.join(runtime, "gta4l-osk.visible")
+    try:
+        with open(state_file, "r", encoding="utf-8") as f:
+            return f.read().strip() == "1"
+    except Exception:
+        return False
+
+
+def find_touch_device(match_tokens):
+    candidates = []
+    for path in sorted(glob.glob("/dev/input/event*")):
+        try:
+            dev = evdev.InputDevice(path)
+        except Exception:
+            continue
+        caps = dev.capabilities()
+        abs_codes = {c for c, _ in caps.get(ecodes.EV_ABS, [])}
+        if ecodes.ABS_MT_POSITION_X not in abs_codes or ecodes.ABS_MT_POSITION_Y not in abs_codes:
+            dev.close()
+            continue
+        name = dev.name or ""
+        if any(tok.lower() in name.lower() for tok in match_tokens):
+            return dev
+        if ecodes.INPUT_PROP_DIRECT in dev.input_props():
+            candidates.append(dev)
+        else:
+            dev.close()
+    if candidates:
+        for extra in candidates[1:]:
+            extra.close()
+        return candidates[0]
+    return None
+
+
+def raw_to_screen(raw_x: float, raw_y: float, max_x: float, max_y: float, transform: int):
+    # SM-T500 Himax/Novatek panel is mounted 180-deg inverted relative to portrait DSI-1.
+    nx = max(0.0, min(1.0, raw_x / max(max_x, 1.0)))
+    ny = max(0.0, min(1.0, raw_y / max(max_y, 1.0)))
+    px = 1.0 - nx
+    py = 1.0 - ny
+    if transform == 90:
+        return (1.0 - py, px)
+    if transform == 270:
+        return (py, 1.0 - px)
+    if transform == 180:
+        return (1.0 - px, 1.0 - py)
+    return (px, py)
+
+
+def run_action(name: str, cmd: str, vptr, pos=None) -> None:
+    if not cmd:
+        return
+    if cmd == "right_click":
+        if pos is not None:
+            send_right_click(vptr, pos[0], pos[1])
+        return
+    log(f"Gesture {name} -> {cmd}")
+    try:
+        subprocess.Popen(
+            ["/bin/sh", "-c", cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception as e:
+        log(f"Failed running {name}: {e}")
+
+
+def run_loop(dev: evdev.InputDevice, cfg: dict, vptr) -> None:
+    abs_x = dev.absinfo(ecodes.ABS_MT_POSITION_X)
+    abs_y = dev.absinfo(ecodes.ABS_MT_POSITION_Y)
+    max_x = float(abs_x.max or 1199)
+    max_y = float(abs_y.max or 1999)
+    transform = int(cfg.get("transform", 90))
+    log(f"Listening on {dev.path} ({dev.name}), max=({max_x:.0f},{max_y:.0f}), transform={transform}")
+
+    try:
+        current_slot = dev.absinfo(ecodes.ABS_MT_SLOT).value
+    except Exception:
+        current_slot = 0
+
+    slot_raw = {}
+    active_slots = {}
+    pending_new = set()
+    session_fingers = {}
+    peak_fingers = 0
+    session_start = 0.0
+    last_fire = 0.0
+    long_press_fired = False
+    long_press_canceled = False
+
+    gestures = cfg["gestures"]
+    tap_max_s = float(cfg["tap_max_ms"]) / 1000.0
+    tap_max_move = float(cfg["tap_max_move"])
+    long_press_s = float(cfg.get("long_press_ms", 600)) / 1000.0
+    long_press_max_move = float(cfg.get("long_press_max_move", 0.025))
+    swipe_min_dist = float(cfg["swipe_min_dist"])
+    edge_y = float(cfg["edge_bottom_start_y"])
+    edge_min_dist = float(cfg["edge_swipe_min_dist"])
+    edge_max_s = float(cfg["edge_swipe_max_ms"]) / 1000.0
+    cooldown_s = float(cfg["cooldown_ms"]) / 1000.0
+
+    while True:
+        timeout = None
+        if (
+            gestures.get("1_long_press")
+            and len(active_slots) == 1
+            and peak_fingers == 1
+            and not long_press_fired
+            and not long_press_canceled
+        ):
+            elapsed = time.monotonic() - session_start
+            timeout = max(0.01, long_press_s - elapsed)
+
+        r, _, _ = select.select([dev.fd], [], [], timeout)
+        now = time.monotonic()
+
+        # Check 1-finger long-press timeout
+        if (
+            not r
+            and gestures.get("1_long_press")
+            and len(active_slots) == 1
+            and peak_fingers == 1
+            and not long_press_fired
+            and not long_press_canceled
+            and (now - session_start) >= long_press_s
+            and (now - last_fire) >= cooldown_s
+        ):
+            tid = next(iter(active_slots.values()))
+            f = session_fingers.get(tid)
+            if f is not None:
+                dist = math.hypot(f["cur_sx"] - f["start_sx"], f["cur_sy"] - f["start_sy"])
+                in_osk = is_osk_visible() and f["cur_sy"] >= 0.58
+                if dist <= long_press_max_move and not in_osk:
+                    long_press_fired = True
+                    last_fire = now
+                    run_action("1_long_press", gestures["1_long_press"], vptr, (f["cur_sx"], f["cur_sy"]))
+                else:
+                    long_press_canceled = True
+            continue
+
+        if not r:
+            continue
+
+        for ev in dev.read():
+            if ev.type == ecodes.EV_ABS:
+                if ev.code == ecodes.ABS_MT_SLOT:
+                    current_slot = ev.value
+                elif ev.code == ecodes.ABS_MT_TRACKING_ID:
+                    if ev.value >= 0:
+                        if not active_slots and not session_fingers:
+                            session_start = time.monotonic()
+                            peak_fingers = 0
+                            long_press_fired = False
+                            long_press_canceled = False
+                        active_slots[current_slot] = ev.value
+                        pending_new.add((current_slot, ev.value))
+                    else:
+                        active_slots.pop(current_slot, None)
+                elif ev.code == ecodes.ABS_MT_POSITION_X:
+                    pos = slot_raw.setdefault(current_slot, [0.0, 0.0])
+                    pos[0] = float(ev.value)
+                elif ev.code == ecodes.ABS_MT_POSITION_Y:
+                    pos = slot_raw.setdefault(current_slot, [0.0, 0.0])
+                    pos[1] = float(ev.value)
+            elif ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_REPORT:
+                for slot, tid in pending_new:
+                    rx, ry = slot_raw.get(slot, [0.0, 0.0])
+                    sx, sy = raw_to_screen(rx, ry, max_x, max_y, transform)
+                    session_fingers[tid] = {
+                        "start_sx": sx,
+                        "start_sy": sy,
+                        "cur_sx": sx,
+                        "cur_sy": sy,
+                    }
+                pending_new.clear()
+
+                for slot, tid in active_slots.items():
+                    if tid in session_fingers and slot in slot_raw:
+                        rx, ry = slot_raw[slot]
+                        sx, sy = raw_to_screen(rx, ry, max_x, max_y, transform)
+                        f = session_fingers[tid]
+                        f["cur_sx"] = sx
+                        f["cur_sy"] = sy
+                        if len(active_slots) == 1 and peak_fingers <= 1 and not long_press_canceled:
+                            if math.hypot(sx - f["start_sx"], sy - f["start_sy"]) > long_press_max_move:
+                                long_press_canceled = True
+
+                if len(active_slots) > peak_fingers:
+                    peak_fingers = len(active_slots)
+                    if peak_fingers > 1:
+                        long_press_canceled = True
+
+                if not active_slots and session_fingers:
+                    now = time.monotonic()
+                    dur = now - session_start
+                    fingers = list(session_fingers.values())
+                    session_fingers.clear()
+
+                    if long_press_fired or (now - last_fire) < cooldown_s:
+                        peak_fingers = 0
+                        long_press_fired = False
+                        long_press_canceled = False
+                        continue
+
+                    fired = None
+                    action_pos = None
+                    if peak_fingers == 1 and len(fingers) == 1:
+                        f = fingers[0]
+                        dsx = f["cur_sx"] - f["start_sx"]
+                        dsy = f["cur_sy"] - f["start_sy"]
+                        if (
+                            f["start_sy"] >= edge_y
+                            and dsy <= -edge_min_dist
+                            and abs(dsy) > 1.5 * abs(dsx)
+                            and dur <= edge_max_s
+                        ):
+                            fired = "edge_bottom_up"
+                    elif peak_fingers in (2, 3, 4) and len(fingers) >= peak_fingers:
+                        dxs = [f["cur_sx"] - f["start_sx"] for f in fingers]
+                        dys = [f["cur_sy"] - f["start_sy"] for f in fingers]
+                        max_move = max(math.hypot(dx, dy) for dx, dy in zip(dxs, dys))
+                        avg_dx = sum(dxs) / len(dxs)
+                        avg_dy = sum(dys) / len(dys)
+                        avg_dist = math.hypot(avg_dx, avg_dy)
+                        avg_sx = sum(f["cur_sx"] for f in fingers) / len(fingers)
+                        avg_sy = sum(f["cur_sy"] for f in fingers) / len(fingers)
+                        action_pos = (avg_sx, avg_sy)
+
+                        if max_move <= tap_max_move and dur <= tap_max_s:
+                            key = f"{peak_fingers}_tap"
+                            if gestures.get(key):
+                                fired = key
+                        elif avg_dist >= swipe_min_dist:
+                            if abs(avg_dx) >= abs(avg_dy):
+                                key = f"{peak_fingers}_swipe_{'right' if avg_dx > 0 else 'left'}"
+                            else:
+                                key = f"{peak_fingers}_swipe_{'down' if avg_dy > 0 else 'up'}"
+                            if gestures.get(key):
+                                fired = key
+
+                    if fired and gestures.get(fired):
+                        last_fire = now
+                        run_action(fired, gestures[fired], vptr, action_pos)
+
+                    peak_fingers = 0
+                    long_press_fired = False
+                    long_press_canceled = False
+
+
+def main() -> int:
+    cfg = load_config()
+    vptr = create_virtual_pointer()
+    try:
+        while True:
+            dev = find_touch_device(cfg.get("device_match", DEFAULT_CONFIG["device_match"]))
+            if dev is None:
+                log("Touch device not found; retrying in 2s...")
+                time.sleep(2.0)
+                continue
+            try:
+                run_loop(dev, cfg, vptr)
+            except OSError as e:
+                log(f"Device read ended ({e}); reconnecting...")
+            finally:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+            time.sleep(1.0)
+    finally:
+        if vptr is not None:
+            vptr.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

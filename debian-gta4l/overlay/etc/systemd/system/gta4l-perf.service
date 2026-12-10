@@ -1,0 +1,17 @@
+[Unit]
+Description=Apply SM-T500 performance profile and monitor performance thermals
+# Exempt the service from the target's implicit reverse ordering.
+DefaultDependencies=no
+After=multi-user.target
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=exec
+ExecStartPre=/bin/sh /usr/local/bin/gta4l-perf boot
+ExecStart=/bin/sh /usr/local/bin/gta4l-perf thermal-guard
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

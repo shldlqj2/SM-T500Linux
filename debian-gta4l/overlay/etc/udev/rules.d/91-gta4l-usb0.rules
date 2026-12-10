@@ -1,0 +1,1 @@
+SUBSYSTEM=="net", ACTION=="add", ATTR{address}=="02:16:42:00:00:01", NAME="usb0"

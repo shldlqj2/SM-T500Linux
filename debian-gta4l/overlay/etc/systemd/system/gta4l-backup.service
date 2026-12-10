@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily SM-T500 snapshot backup to microSD (/mnt/sdcard/backups)
+After=local-fs.target mnt-sdcard.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gta4l-backup run
+Nice=19
+IOSchedulingClass=idle
+AllowedCPUs=0-3
+MemoryHigh=256M
+MemoryMax=384M
+UMask=0077

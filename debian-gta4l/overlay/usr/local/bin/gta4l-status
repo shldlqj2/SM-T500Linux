@@ -1,0 +1,175 @@
+#!/bin/sh
+# Report SM-T500 health without changing system state.
+export LC_ALL=C
+PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+label_color=
+reset_color=
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    label_color=$(printf '\033[1;36m')
+    reset_color=$(printf '\033[0m')
+fi
+
+row() {
+    printf '%s%-13s%s %s\n' "$label_color" "$1" "$reset_color" "${2:-unavailable}"
+}
+
+read_value() {
+    if [ -r "$1" ]; then
+        cat "$1" 2>/dev/null
+    fi
+}
+
+frequency() {
+    awk -v value="$1" -v scale="$2" 'BEGIN {
+        if (value ~ /^[0-9]+$/ && value > 0)
+            printf "%.0f MHz", value / scale
+        else
+            printf "unavailable"
+    }'
+}
+
+cpu_status() {
+    directory="/sys/devices/system/cpu/cpu$1/cpufreq"
+    speed=$(read_value "$directory/scaling_cur_freq")
+    governor=$(read_value "$directory/scaling_governor")
+    printf '%s (%s)' "$(frequency "$speed" 1000)" "${governor:-unavailable}"
+}
+
+max_soc_temp() {
+    for zone in /sys/class/thermal/thermal_zone*; do
+        [ -r "$zone/type" ] || continue
+        case "$(read_value "$zone/type")" in
+            *cpu*|*gpu*|*soc*|*tsens*|mapss-*|cdsp-*|modem*-*|display-*|wlan-*|camera-*|video-*)
+                read_value "$zone/temp"
+                ;;
+        esac
+    done | awk '/^-?[0-9]+$/ && (!seen || $1 > maximum) { maximum=$1; seen=1 }
+        END { if (seen) printf "%.1f C", maximum / 1000 }'
+}
+
+memory_status() {
+    awk '/^MemTotal:/ { total=$2 } /^MemAvailable:/ { available=$2 }
+        END { if (total && available) printf "%.0f / %.0f MiB used", (total-available)/1024, total/1024 }' /proc/meminfo
+}
+
+zram_status() {
+    algo=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null)
+    awk -v algo="${algo:-?}" '$1 ~ /^\/dev\/zram[0-9]+$/ { total+=$3; used+=$4 }
+        END { if (total) printf "%.0f / %.0f MiB swap used (%s)", used/1024, total/1024, algo }' /proc/swaps
+}
+
+wifi_status() {
+    for directory in /sys/class/net/*; do
+        [ -d "$directory/wireless" ] || [ -e "$directory/phy80211" ] || continue
+        iface=${directory##*/}
+        wifi_ip=$(ip -4 -o addr show dev "$iface" scope global 2>/dev/null | awk '{ print $4; exit }')
+        [ -n "$wifi_ip" ] || continue
+        signal=$(iw dev "$iface" link 2>/dev/null | awk '/^[[:space:]]*signal:/ { print $2; exit }')
+        if [ -z "$signal" ] && [ -r /proc/net/wireless ]; then
+            signal=$(awk -v name="$iface:" '$1 == name { printf "%.0f", $4; exit }' /proc/net/wireless)
+        fi
+        if [ -n "$signal" ]; then
+            signal="$signal dBm"
+        else
+            strength=$(nmcli -t -f IN-USE,SIGNAL device wifi list ifname "$iface" --rescan no 2>/dev/null |
+                awk -F: '$1 == "*" && $2 ~ /^[0-9]+$/ { print $2; exit }')
+            signal="${strength:+$strength% signal}"
+        fi
+        printf '%s %s (%s)' "$iface" "$wifi_ip" "${signal:-signal unavailable}"
+        return
+    done
+}
+
+battery_status() {
+    for supply in /sys/class/power_supply/*; do
+        [ "$(read_value "$supply/type")" = Battery ] || continue
+        charge=$(read_value "$supply/capacity")
+        status=$(read_value "$supply/status")
+        curr=$(read_value "$supply/current_now")
+        volt=$(read_value "$supply/voltage_now")
+        detail=$(awk -v c="$curr" -v v="$volt" 'BEGIN {
+            if (c ~ /^-?[0-9]+$/ && v ~ /^[0-9]+$/ && v > 0)
+                printf ", %+.0f mA / %.2f V / %+.1f W", c / 1000, v / 1000000, (c * v) / 1e12
+        }')
+        printf '%s%% (%s%s)%s' "${charge:-?}" "${status:-unknown}" "$detail" "$(charge_guard_status)"
+        return
+    done
+}
+
+charge_guard_status() {
+    config=/etc/default/gta4l-charge
+    knob=/sys/module/pmi632_chg_wdog/parameters/charging_enabled
+    [ -r "$config" ] || [ -e "$knob" ] || return 0
+    mode=$(sed -n 's/^GTA4L_CHARGE_MODE=["'\'']\{0,1\}\([a-z]*\).*/\1/p' "$config" 2>/dev/null | tail -n 1)
+    start=$(sed -n 's/^GTA4L_CHARGE_START_PCT=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$config" 2>/dev/null | tail -n 1)
+    stop=$(sed -n 's/^GTA4L_CHARGE_STOP_PCT=["'\'']\{0,1\}\([0-9]*\).*/\1/p' "$config" 2>/dev/null | tail -n 1)
+    case "$(read_value "$knob")" in
+        1|Y|y|true) state=kernel=charging ;;
+        0|N|n|false) state=kernel=passthrough ;;
+        *) [ -e "$knob" ] && state=kernel=unknown || state='kernel=awaiting passthrough kernel' ;;
+    esac
+    printf ' [%s %s-%s%%, %s]' "${mode:-auto}" "${start:-50}" "${stop:-60}" "$state"
+}
+
+docker_status() {
+    if systemctl is-active --quiet docker.service 2>/dev/null; then
+        if containers=$(timeout 3 docker ps --quiet 2>/dev/null); then
+            printf '%s running' "$(printf '%s\n' "$containers" | awk 'NF { count++ } END { print count+0 }')"
+        else
+            printf 'active (ps unavailable)'
+        fi
+    elif systemctl is-active --quiet docker.socket 2>/dev/null; then
+        printf 'standby (on-demand socket)'
+    elif command -v dockerd >/dev/null 2>&1; then
+        printf 'stopped'
+    else
+        printf 'not installed'
+    fi
+}
+
+perf_status() {
+    service_state=$(systemctl is-active gta4l-perf.service 2>/dev/null)
+    lru_state=$(systemctl is-active gta4l-mglru.service 2>/dev/null)
+    lru=$(read_value /sys/kernel/mm/lru_gen/enabled)
+    ttl=$(read_value /sys/kernel/mm/lru_gen/min_ttl_ms)
+    mthp=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled 2>/dev/null)
+    tcp=$(read_value /proc/sys/net/ipv4/tcp_congestion_control)
+    scheduler=$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/mmcblk0/queue/scheduler 2>/dev/null)
+    swappiness=$(read_value /proc/sys/vm/swappiness)
+    eas=$(read_value /proc/sys/kernel/sched_energy_aware)
+    [ -n "$eas" ] || eas=off
+    printf '%s (EAS=%s), MGLRU %s (%s, TTL %s ms), mTHP64k=%s, %s, TCP %s, swappiness %s' \
+        "${service_state:-unknown}" "$eas" "${lru_state:-unknown}" "${lru:-unknown}" \
+        "${ttl:-unknown}" "${mthp:-n/a}" "${scheduler:-unknown}" "${tcp:-unknown}" "${swappiness:-unknown}"
+}
+
+row Uptime "$(uptime -p 2>/dev/null)"
+row Load "$(awk '{print $1, $2, $3}' /proc/loadavg)"
+row CPU0 "$(cpu_status 0)"
+row CPU4 "$(cpu_status 4)"
+row GPU "$(frequency "$(read_value /sys/class/devfreq/5900000.gpu/cur_freq)" 1000000)"
+row 'SoC max temp' "$(max_soc_temp)"
+row RAM "$(memory_status)"
+row ZRAM "$(zram_status)"
+row eMMC "$(df -hP / | awk 'NR == 2 { printf "%s free (%s used)", $4, $5 }')"
+if mountpoint -q /mnt/data 2>/dev/null; then
+    row Data "$(df -hP /mnt/data | awk 'NR == 2 { printf "%s free (%s used)", $4, $5 }')"
+fi
+if mountpoint -q /mnt/sdcard 2>/dev/null; then
+    row microSD "$(df -hP /mnt/sdcard | awk 'NR == 2 { printf "%s free (%s used)", $4, $5 }')"
+fi
+if [ -r /var/lib/gta4l-backup/last-status ]; then
+    row Backup "$(awk '($1 == "OK" || $1 == "WARN") && NF >= 9 { printf "%s %s (%s, %s, %s, %s, %s)", $1, $2, $3, $6, $7, $8, $9; next } { print }' /var/lib/gta4l-backup/last-status 2>/dev/null)"
+fi
+row Wi-Fi "$(wifi_status)"
+row Docker "$(docker_status)"
+case "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" in
+    yes) row NTP 'synchronized' ;;
+    no) row NTP 'unsynchronized' ;;
+    *) row NTP '' ;;
+esac
+row Display "$(timeout 3 gta4l-screen status 2>/dev/null)"
+row Battery "$(battery_status)"
+row earlyoom "$(systemctl is-active earlyoom.service 2>/dev/null)"
+row gta4l-perf "$(perf_status)"

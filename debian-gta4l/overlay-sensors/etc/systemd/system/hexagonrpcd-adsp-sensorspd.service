@@ -1,0 +1,21 @@
+[Unit]
+Description=GTA4L Qualcomm ADSP FastRPC sensor process
+BindsTo=hexagonrpcd-adsp-rootpd.service
+After=hexagonrpcd-adsp-rootpd.service
+ConditionPathExists=/dev/fastrpc-adsp
+ConditionFileIsExecutable=/usr/local/bin/hexagonrpcd-gta4l
+ConditionDirectoryNotEmpty=/usr/share/qcom/sm6115/Samsung/gta4l/sensors/registry
+
+[Service]
+User=fastrpc
+Group=fastrpc
+StateDirectory=gta4l-sensors
+ExecStart=/usr/local/bin/hexagonrpcd-gta4l -f /dev/fastrpc-adsp -d adsp -s -R /var/lib/gta4l-sensors
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

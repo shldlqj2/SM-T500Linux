@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+battery=/sys/class/power_supply/qcom-qg-battery
+state=/var/lib/gta4l-battery
+[ -d "$battery" ] || exit 0
+case "$1" in
+    restore)
+        if [ -s "$state/charge_full" ]; then
+            cat "$state/charge_full" > "$battery/charge_full"
+        fi
+        if [ -n "$(find "$state" -maxdepth 1 -name charge_now -size +0c -mtime -7)" ]; then
+            cat "$state/charge_now" > "$battery/charge_now"
+        fi
+        ;;
+    save)
+        full=$(cat "$battery/charge_full")
+        now=$(cat "$battery/charge_now")
+        printf '%s\n' "$full" > "$state/charge_full"
+        printf '%s\n' "$now" > "$state/charge_now"
+        ;;
+    *) exit 2 ;;
+esac

@@ -1,0 +1,64 @@
+#!/bin/sh
+# Control SM-T500 DSI-1 display power (DPMS) without suspending CPU, Docker, or SSH.
+set -eu
+
+UID_NUM="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_NUM}"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+OUTPUT="DSI-1"
+TS_FILE="$XDG_RUNTIME_DIR/gta4l-screen.last_on"
+LOCK_FILE="$XDG_RUNTIME_DIR/gta4l-screen.lock"
+
+now_ms() {
+    date +%s%3N 2>/dev/null || printf '%s000\n' "$(date +%s)"
+}
+
+screen_state() {
+    wlopm 2>/dev/null | awk -v out="$OUTPUT" '$1 == out { print $2; exit }'
+}
+
+do_on() {
+    wlopm --on "$OUTPUT" >/dev/null 2>&1 || true
+    now_ms > "$TS_FILE"
+}
+
+do_off() {
+    if command -v gta4l-osk >/dev/null 2>&1; then
+        gta4l-osk hide >/dev/null 2>&1 || true
+    fi
+    wlopm --off "$OUTPUT" >/dev/null 2>&1 || true
+}
+
+exec 9>"$LOCK_FILE"
+flock 9
+
+case "${1:-toggle}" in
+    on)
+        do_on
+        ;;
+    off)
+        do_off
+        ;;
+    toggle)
+        st="$(screen_state || true)"
+        if [ "$st" = "off" ]; then
+            do_on
+        else
+            # Guard against race with swayidle resume on Power key wake
+            last_on="$(cat "$TS_FILE" 2>/dev/null || printf 0)"
+            now="$(now_ms)"
+            diff=$((now - last_on))
+            if [ "$diff" -ge 1000 ] || [ "$diff" -lt 0 ]; then
+                do_off
+            fi
+        fi
+        ;;
+    status)
+        screen_state
+        ;;
+    *)
+        echo "Usage: $0 {on|off|toggle|status}" >&2
+        exit 2
+        ;;
+esac

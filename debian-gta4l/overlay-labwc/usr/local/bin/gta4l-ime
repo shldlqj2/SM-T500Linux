@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+UID_NUM="$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$UID_NUM/bus}"
+
+refresh_waybar() {
+    pkill -RTMIN+8 -u "$UID_NUM" -x waybar 2>/dev/null || true
+}
+
+current_im() {
+    fcitx5-remote -n 2>/dev/null || printf 'keyboard-us\n'
+}
+
+case "${1:-status}" in
+    status)
+        im="$(current_im)"
+        state="$(fcitx5-remote 2>/dev/null || printf '0')"
+        if [ "$im" = "hangul" ] || [ "$state" = "2" ]; then
+            printf '{"text":"한","class":"hangul","tooltip":"한글 입력 중 (터치하여 영문 전환)"}\n'
+        else
+            printf '{"text":"EN","class":"english","tooltip":"영문 입력 중 (터치하여 한글 전환)"}\n'
+        fi
+        ;;
+    set-ko)
+        fcitx5-remote -s hangul 2>/dev/null || true
+        fcitx5-remote -o 2>/dev/null || true
+        refresh_waybar
+        ;;
+    set-en)
+        fcitx5-remote -s keyboard-us 2>/dev/null || true
+        fcitx5-remote -c 2>/dev/null || true
+        refresh_waybar
+        ;;
+    toggle)
+        fcitx5-remote -t 2>/dev/null || true
+        refresh_waybar
+        ;;
+    *)
+        echo "Usage: $0 {status|toggle|set-ko|set-en}" >&2
+        exit 2
+        ;;
+esac

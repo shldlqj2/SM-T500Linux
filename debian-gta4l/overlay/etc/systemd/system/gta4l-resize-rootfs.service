@@ -1,0 +1,11 @@
+[Unit]
+Description=Expand Debian ext4 to the full userdata partition
+ConditionPathExists=!/var/lib/gta4l-rootfs-resized
+After=local-fs.target systemd-remount-fs.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gta4l-resize-rootfs
+
+[Install]
+WantedBy=multi-user.target

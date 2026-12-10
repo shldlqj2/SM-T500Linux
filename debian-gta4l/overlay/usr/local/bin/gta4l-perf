@@ -1,0 +1,514 @@
+#!/bin/sh
+set -eu
+
+cpu_root=/sys/devices/system/cpu/cpufreq
+cpu_sys=/sys/devices/system/cpu
+gpu=/sys/class/devfreq/5900000.gpu
+eas_sysctl=/proc/sys/kernel/sched_energy_aware
+user_cgroup=/sys/fs/cgroup/user.slice/user-1000.slice
+state_file=/run/gta4l-perf.profile
+tier_file=/run/gta4l-perf.tier
+
+# Hardware passive trips are 90/95 C (CPU) and 85 C (GPU), critical 110 C.
+# Stepped hysteresis keeps sustained throughput high and auto-recovers when cool.
+performance_entry=72000
+tier1_up=74000
+tier1_down=67000
+tier2_up=79000
+tier2_down=71000
+tier3_up=83000
+tier3_down=75000
+
+warn() { printf '%s\n' "gta4l-perf: $*" >&2; }
+
+read_value() {
+    if [ -r "$1" ]; then
+        read -r _rv < "$1" 2>/dev/null || _rv=unavailable
+        printf '%s\n' "$_rv"
+    else
+        printf '%s\n' unavailable
+    fi
+}
+
+write_value() {
+    [ -e "$1" ] || return 0
+    _cur=
+    read -r _cur < "$1" 2>/dev/null || true
+    if [ "$_cur" = "$2" ]; then
+        return 0
+    fi
+    if ! printf '%s\n' "$2" > "$1" 2>/dev/null; then
+        warn "could not set $1 to $2"
+        return 1
+    fi
+}
+
+profile_settings() {
+    case "$1" in
+        balanced)
+            governor=schedutil rate=2000
+            cpu0_min=614400 cpu0_max=1804800
+            cpu4_min=652800 cpu4_max=2016000
+            gpu_min=465000000 gpu_max=950000000 gpu_poll=10
+            eas=1 deep_idle_disable=0 uclamp_min=20.00 ;;
+        performance)
+            governor=performance rate=0
+            cpu0_min=614400 cpu0_max=1804800
+            cpu4_min=652800 cpu4_max=2016000
+            gpu_min=745000000 gpu_max=950000000 gpu_poll=10
+            eas=0 deep_idle_disable=0 uclamp_min=50.00 ;;
+        max)
+            governor=performance rate=0
+            cpu0_min=1804800 cpu0_max=1804800
+            cpu4_min=2016000 cpu4_max=2016000
+            gpu_min=950000000 gpu_max=950000000 gpu_poll=10
+            eas=0 deep_idle_disable=1 uclamp_min=80.00 ;;
+        powersave)
+            governor=schedutil rate=4000
+            cpu0_min=300000 cpu0_max=1305600
+            cpu4_min=300000 cpu4_max=1401600
+            gpu_min=320000000 gpu_max=600000000 gpu_poll=50
+            eas=1 deep_idle_disable=0 uclamp_min=0.00 ;;
+        *) warn "expected balanced, performance, max or powersave (got '$1')"; return 2 ;;
+    esac
+}
+
+cpu_apply() {
+    policy=$cpu_root/policy$1
+    cmin=$2
+    cmax=$3
+    cur_max=$(read_value "$policy/scaling_max_freq")
+    if [ "$cur_max" != unavailable ] && [ "$cmin" -gt "$cur_max" ]; then
+        write_value "$policy/scaling_max_freq" "$cmax" || return
+        write_value "$policy/scaling_min_freq" "$cmin" || return
+    else
+        write_value "$policy/scaling_min_freq" "$cmin" || return
+        write_value "$policy/scaling_max_freq" "$cmax" || return
+    fi
+    write_value "$policy/scaling_governor" "$governor" || return
+    if [ "$governor" = schedutil ]; then
+        tunable=$policy/schedutil/rate_limit_us
+        [ -e "$tunable" ] || tunable=$cpu_root/schedutil/rate_limit_us
+        if [ -w "$tunable" ]; then
+            write_value "$tunable" "$rate" || return
+        else
+            warn "no writable schedutil rate_limit_us for policy$1"
+        fi
+    fi
+}
+
+cpuidle_apply() {
+    for st in "$cpu_sys"/cpu[0-7]/cpuidle/state1/disable; do
+        [ -w "$st" ] && write_value "$st" "$1" || true
+    done
+}
+
+eas_uclamp_apply() {
+    if [ "$governor" = schedutil ] && [ -w "$eas_sysctl" ]; then
+        write_value "$eas_sysctl" "$eas" || true
+    fi
+    if [ -w "$user_cgroup/cpu.uclamp.min" ]; then
+        write_value "$user_cgroup/cpu.uclamp.min" "$uclamp_min" || true
+    fi
+}
+
+gpu_apply() {
+    write_value "$gpu/governor" simple_ondemand || return
+    cur_min=$(read_value "$gpu/min_freq")
+    if [ "$cur_min" != unavailable ] && [ "$cur_min" -gt "$gpu_max" ]; then
+        write_value "$gpu/min_freq" "$gpu_min" || return
+    fi
+    write_value "$gpu/max_freq" "$gpu_max" || return
+    write_value "$gpu/min_freq" "$gpu_min" || return
+    if [ -w "$gpu/polling_interval" ]; then
+        write_value "$gpu/polling_interval" "$gpu_poll" || return
+    fi
+}
+
+irq_targets() {
+    # Match action names and controller names from the running kernel.
+    awk '
+        $1 ~ /^[0-9]+:$/ {
+            irq = $1; sub(/:$/, "", irq)
+            for (i = 2; i <= NF && $i ~ /^[0-9]+$/; ++i) {}
+            chip = $i
+            name = $NF
+            if (name ~ /^WLAN_CE_[0-9]+$/) {
+                ce = name; sub(/^WLAN_CE_/, "", ce)
+                cpu = (ce == 0 ? 1 : (ce - 1) % 3 + 1)
+            } else if (name ~ /^(c800000\.wifi|ath10k|ath10k_pci|ath10k_snoc)$/) cpu = 1
+            else if (name ~ /^(gpu-irq|5900000\.gpu|venus|5a00000\.video-codec|5e00000\.display-subsystem|mdss|msm|dsi_isr)$/) cpu = 2
+            else if (name ~ /^(mmc1|4784000\.mmc)$/) cpu = 1
+            else if (name ~ /^(mmc0|4744000\.mmc|4a80000\.spi|spi0\.0)$/) cpu = 3
+            else next
+            if (chip ~ /^(GICv3|msm_mdss|msmgpio)$/) print irq, cpu, chip, name
+        }
+    ' /proc/interrupts
+}
+
+irq_apply() {
+    irq_targets | while read -r irq cpu chip name; do
+        path=/proc/irq/$irq
+        # Chained MDSS and GPIO children have no independent routing on SM6115.
+        [ "$chip" = GICv3 ] || continue
+        affinity=$path/smp_affinity_list
+        if [ ! -w "$affinity" ]; then
+            warn "IRQ $irq ($name) affinity is unavailable"
+            continue
+        fi
+        if ! write_value "$affinity" "$cpu"; then
+            continue
+        fi
+        effective=$(read_value "$path/effective_affinity_list")
+        if [ "$effective" != "$cpu" ]; then
+            warn "IRQ $irq ($name) requested CPU $cpu, effective CPU $effective"
+        fi
+    done
+}
+
+rps_apply() {
+    # Spread Wi-Fi RX softirq packet processing across LITTLE CPUs 1-3 (mask 0e),
+    # keeping CPU 0 and BIG Cortex-A73 cores 4-7 free for interactive UI and compute.
+    for q in /sys/class/net/wl*/queues/rx-*; do
+        [ -d "$q" ] || continue
+        [ -w "$q/rps_cpus" ] && write_value "$q/rps_cpus" 0e || true
+        [ -w "$q/rps_flow_cnt" ] && write_value "$q/rps_flow_cnt" 4096 || true
+    done
+}
+
+boost_interactive_procs() {
+    if command -v pgrep >/dev/null 2>&1; then
+        for pid in $(pgrep -x labwc 2>/dev/null || true); do
+            renice -n -10 -p "$pid" >/dev/null 2>&1 || true
+            command -v ionice >/dev/null 2>&1 && ionice -c 2 -n 0 -p "$pid" >/dev/null 2>&1 || true
+        done
+        for pid in $(pgrep -f '/usr/local/bin/gta4l-touch-gestures' 2>/dev/null || true); do
+            renice -n -10 -p "$pid" >/dev/null 2>&1 || true
+        done
+        for pid in $(pgrep -x Xwayland 2>/dev/null || true); do
+            renice -n -5 -p "$pid" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+soc_temp_files=
+init_soc_temp_files() {
+    if [ -n "$soc_temp_files" ]; then
+        return 0
+    fi
+    for zone in /sys/class/thermal/thermal_zone*; do
+        read -r ztype < "$zone/type" 2>/dev/null || continue
+        case "$ztype" in pmi632-*|pm6125-*) continue ;; esac
+        if [ -r "$zone/temp" ]; then
+            soc_temp_files="${soc_temp_files}${soc_temp_files:+ }$zone/temp"
+        fi
+    done
+}
+
+# Pure POSIX builtin loop (zero subshells/forks, cached zone list) for the thermal guard.
+read_max_soc_temp() {
+    init_soc_temp_files
+    max_temp=0
+    for zfile in $soc_temp_files; do
+        read -r ztemp < "$zfile" 2>/dev/null || continue
+        case "$ztemp" in ''|*[!0-9]*) continue ;; esac
+        if [ "$ztemp" -gt "$max_temp" ]; then
+            max_temp=$ztemp
+        fi
+    done
+}
+
+max_soc_temp() {
+    read_max_soc_temp
+    printf '%s\n' "$max_temp"
+}
+
+save_state() {
+    printf '%s\n' "$1" > "$state_file" 2>/dev/null || true
+    printf '%s\n' "${2:-0}" > "$tier_file" 2>/dev/null || true
+}
+
+read_requested_profile() {
+    if [ -r "$state_file" ] && read -r _req < "$state_file" 2>/dev/null; then
+        case "$_req" in balanced|performance|max|powersave) printf '%s\n' "$_req"; return ;; esac
+    fi
+    printf '%s\n' none
+}
+
+apply_thermal_tier() {
+    base=$1
+    tier=$2
+    case "$tier" in
+        0)
+            profile_settings "$base" || return
+            cpu_apply 0 "$cpu0_min" "$cpu0_max" || return
+            cpu_apply 4 "$cpu4_min" "$cpu4_max" || return
+            gpu_apply || return
+            cpuidle_apply "$deep_idle_disable"
+            eas_uclamp_apply
+            ;;
+        1)
+            governor=performance rate=0 eas=0 uclamp_min=40.00
+            gpu_min=465000000 gpu_max=900000000 gpu_poll=15
+            cpu_apply 0 614400 1612800 || return
+            cpu_apply 4 652800 1804800 || return
+            gpu_apply || return
+            cpuidle_apply 0
+            eas_uclamp_apply
+            ;;
+        2)
+            governor=schedutil rate=2000 eas=0 uclamp_min=25.00
+            gpu_min=465000000 gpu_max=745000000 gpu_poll=20
+            cpu_apply 0 300000 1420800 || return
+            cpu_apply 4 300000 1536000 || return
+            gpu_apply || return
+            cpuidle_apply 0
+            eas_uclamp_apply
+            ;;
+        3)
+            profile_settings powersave || return
+            cpu_apply 0 "$cpu0_min" "$cpu0_max" || return
+            cpu_apply 4 "$cpu4_min" "$cpu4_max" || return
+            gpu_apply || return
+            cpuidle_apply 0
+            eas_uclamp_apply
+            ;;
+    esac
+    printf '%s\n' "$tier" > "$tier_file" 2>/dev/null || true
+}
+
+active_profile() {
+    g0=$(read_value "$cpu_root/policy0/scaling_governor")
+    g4=$(read_value "$cpu_root/policy4/scaling_governor")
+    m0=$(read_value "$cpu_root/policy0/scaling_max_freq")
+    m4=$(read_value "$cpu_root/policy4/scaling_max_freq")
+    n0=$(read_value "$cpu_root/policy0/scaling_min_freq")
+    n4=$(read_value "$cpu_root/policy4/scaling_min_freq")
+    gg=$(read_value "$gpu/governor")
+    gn=$(read_value "$gpu/min_freq")
+    gx=$(read_value "$gpu/max_freq")
+    for candidate in max performance balanced powersave; do
+        profile_settings "$candidate"
+        if [ "$g0" = "$governor" ] && [ "$g4" = "$governor" ] &&
+           [ "$m0" = "$cpu0_max" ] && [ "$m4" = "$cpu4_max" ] &&
+           [ "$n0" = "$cpu0_min" ] && [ "$n4" = "$cpu4_min" ] &&
+           [ "$gg" = simple_ondemand ] && [ "$gn" = "$gpu_min" ] &&
+           [ "$gx" = "$gpu_max" ]; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+    req=$(read_requested_profile)
+    tier=$(read_value "$tier_file")
+    if [ "$req" != none ] && [ "$tier" != unavailable ] && [ "$tier" != 0 ]; then
+        printf '%s (thermal tier %s)\n' "$req" "$tier"
+        return
+    fi
+    printf '%s\n' custom
+}
+
+needs_thermal_guard() {
+    read -r _g0 < "$cpu_root/policy0/scaling_governor" 2>/dev/null || _g0=
+    read -r _g4 < "$cpu_root/policy4/scaling_governor" 2>/dev/null || _g4=
+    if [ "$_g0" = performance ] || [ "$_g4" = performance ]; then
+        return 0
+    fi
+    if [ -r "$state_file" ] && read -r _req < "$state_file" 2>/dev/null; then
+        [ "$_req" = performance ] || [ "$_req" = max ]
+        return
+    fi
+    return 1
+}
+
+configure() {
+    profile_settings "$1" || return
+    save_state "$1" 0
+    cpu_apply 0 "$cpu0_min" "$cpu0_max" || return
+    cpu_apply 4 "$cpu4_min" "$cpu4_max" || return
+    gpu_apply || return
+    cpuidle_apply "$deep_idle_disable"
+    eas_uclamp_apply
+    irq_apply
+    rps_apply
+    boost_interactive_procs
+    printf 'Applied %s profile\n' "$1"
+}
+
+safe_to_perform() {
+    read_max_soc_temp
+    if [ "$max_temp" -eq 0 ] || [ "$max_temp" -ge "$1" ]; then
+        warn "high-performance entry requires SoC temp below $1 mC (current $max_temp)"
+        return 1
+    fi
+}
+
+guard() {
+    cur_tier=0
+    boost_ticks=0
+    while :; do
+        # Re-apply user-1000 uclamp and labwc nice once desktop session appears after boot.
+        if [ "$boost_ticks" -lt 15 ]; then
+            boost_ticks=$((boost_ticks + 1))
+            if [ -r "$state_file" ]; then
+                flock 9
+                if read -r _rp < "$state_file" 2>/dev/null; then
+                    case "$_rp" in
+                        balanced|performance|max|powersave)
+                            profile_settings "$_rp" 2>/dev/null || true
+                            if [ -w "$user_cgroup/cpu.uclamp.min" ]; then
+                                read -r _uc < "$user_cgroup/cpu.uclamp.min" 2>/dev/null || _uc=
+                                [ "$_uc" = "$uclamp_min" ] || printf '%s\n' "$uclamp_min" > "$user_cgroup/cpu.uclamp.min" 2>/dev/null || true
+                            fi
+                            ;;
+                    esac
+                fi
+                flock -u 9
+            fi
+            if [ "$boost_ticks" -eq 5 ] || [ "$boost_ticks" -eq 15 ]; then
+                boost_interactive_procs
+            fi
+        fi
+
+        if needs_thermal_guard; then
+            read_max_soc_temp
+            read -r cur_tier < "$tier_file" 2>/dev/null || cur_tier=0
+            case "$cur_tier" in 0|1|2|3) ;; *) cur_tier=0 ;; esac
+
+            next_tier=$cur_tier
+            if [ "$max_temp" -eq 0 ] || [ "$max_temp" -ge "$tier3_up" ]; then
+                next_tier=3
+            elif [ "$max_temp" -ge "$tier2_up" ]; then
+                if [ "$cur_tier" -lt 2 ]; then next_tier=2; fi
+            elif [ "$max_temp" -ge "$tier1_up" ]; then
+                if [ "$cur_tier" -lt 1 ]; then next_tier=1; fi
+            fi
+
+            # Step down (recover performance) only after crossing hysteresis floor.
+            if [ "$max_temp" -gt 0 ]; then
+                if [ "$cur_tier" -eq 3 ] && [ "$max_temp" -le "$tier3_down" ]; then
+                    next_tier=2
+                elif [ "$cur_tier" -eq 2 ] && [ "$max_temp" -le "$tier2_down" ]; then
+                    next_tier=1
+                elif [ "$cur_tier" -eq 1 ] && [ "$max_temp" -le "$tier1_down" ]; then
+                    next_tier=0
+                fi
+            fi
+
+            if [ "$next_tier" -ne "$cur_tier" ]; then
+                flock 9
+                base=$(read_requested_profile)
+                case "$base" in performance|max) ;; *) base=performance ;; esac
+                if needs_thermal_guard; then
+                    warn "SoC ${max_temp} mC: thermal tier ${cur_tier} -> ${next_tier} (base ${base})"
+                    apply_thermal_tier "$base" "$next_tier" || warn "thermal tier change failed"
+                fi
+                flock -u 9
+            fi
+            if [ "$max_temp" -ge 65000 ] || [ "$next_tier" -gt 0 ]; then
+                sleep 0.5
+            else
+                sleep 2
+            fi
+        else
+            sleep 2
+        fi
+    done
+}
+
+status() {
+    printf 'Profile: %s\n' "$(active_profile)"
+    printf 'Boot profile: %s\n' "$GTA4L_PERF_PROFILE"
+    for cluster in 0 4; do
+        policy=$cpu_root/policy$cluster
+        rl=
+        if [ "$(read_value "$policy/scaling_governor")" = schedutil ]; then
+            rl=", rate_limit $(read_value "$policy/schedutil/rate_limit_us") us"
+        fi
+        printf 'CPU%s: %s, cur/min/max %s/%s/%s kHz%s\n' "$cluster" \
+            "$(read_value "$policy/scaling_governor")" "$(read_value "$policy/scaling_cur_freq")" \
+            "$(read_value "$policy/scaling_min_freq")" "$(read_value "$policy/scaling_max_freq")" "$rl"
+    done
+    eas_val=$(read_value "$eas_sysctl")
+    if [ "$eas_val" = unavailable ]; then
+        eas_val="off (non-schedutil)"
+    fi
+    printf 'EAS: %s | deep-idle(state1) disabled: %s | user-1000 uclamp.min: %s%%\n' \
+        "$eas_val" \
+        "$(read_value "$cpu_sys/cpu4/cpuidle/state1/disable")" \
+        "$(read_value "$user_cgroup/cpu.uclamp.min")"
+    printf 'GPU: %s, cur/min/max %s/%s/%s Hz, polling %s ms\n' \
+        "$(read_value "$gpu/governor")" "$(read_value "$gpu/cur_freq")" \
+        "$(read_value "$gpu/min_freq")" "$(read_value "$gpu/max_freq")" \
+        "$(read_value "$gpu/polling_interval")"
+    temperature=$(max_soc_temp)
+    if [ "$temperature" -gt 0 ]; then
+        awk -v temp="$temperature" 'BEGIN {printf "Max SoC temperature: %.1f C\n", temp / 1000}'
+    else
+        printf 'Max SoC temperature: unavailable\n'
+    fi
+    printf 'Thermal tier: %s (0=full, 1=74C, 2=79C, 3=83C cooldown)\n' "$(read_value "$tier_file")"
+    for q in /sys/class/net/wl*/queues/rx-0; do
+        [ -d "$q" ] && printf 'Wi-Fi RPS/RFS: cpus=%s flow_cnt=%s\n' \
+            "$(read_value "$q/rps_cpus")" "$(read_value "$q/rps_flow_cnt")"
+    done
+    printf 'IRQ placement (requested / effective CPU list)\n'
+    irq_targets | while read -r irq cpu chip name; do
+        path=/proc/irq/$irq
+        effective=$(read_value "$path/effective_affinity_list")
+        printf '  %3s %-22s %s / %s (%s)\n' "$irq" "$name" \
+            "$(read_value "$path/smp_affinity_list")" "${effective:-unavailable}" "$chip"
+    done
+}
+
+GTA4L_PERF_PROFILE=performance
+if [ -r /etc/default/gta4l-perf ]; then
+    . /etc/default/gta4l-perf
+fi
+
+if [ "$#" -gt 1 ]; then
+    warn "usage: gta4l-perf [balanced|performance|max|powersave|status]"
+    exit 2
+fi
+
+action=${1:-apply}
+case "$action" in
+    status) status; exit ;;
+    apply)
+        action=$GTA4L_PERF_PROFILE
+        profile_settings "$action" || exit "$?"
+        ;;
+    balanced|performance|max|powersave|boot|thermal-guard) ;;
+    *) warn "usage: gta4l-perf [balanced|performance|max|powersave|status]"; exit 2 ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+    warn "applying a profile requires root"
+    exit 1
+fi
+
+# Lock the installed script inode so concurrent invocations share a lock.
+exec 9< "$0"
+if [ "$action" = thermal-guard ]; then
+    guard
+    exit
+fi
+flock 9
+if [ "$action" = boot ]; then
+    action=$GTA4L_PERF_PROFILE
+    profile_settings "$action" || exit "$?"
+    if { [ "$action" = performance ] || [ "$action" = max ]; } && ! safe_to_perform "$performance_entry"; then
+        save_state "$action" 2
+        apply_thermal_tier "$action" 2
+        irq_apply
+        rps_apply
+        printf 'Started %s profile in thermal tier 2 (auto-recovers on cooldown)\n' "$action"
+        exit 0
+    fi
+elif [ "$action" = performance ] || [ "$action" = max ]; then
+    if ! systemctl is-active --quiet gta4l-perf.service; then
+        warn "start gta4l-perf.service before selecting $action"
+        exit 1
+    fi
+    safe_to_perform "$performance_entry"
+fi
+configure "$action"

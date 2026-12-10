@@ -1,0 +1,24 @@
+{
+  "device_match": ["Himax", "Novatek", "Touchscreen"],
+  "transform": 90,
+  "tap_max_ms": 450,
+  "tap_max_move": 0.06,
+  "long_press_ms": 600,
+  "long_press_max_move": 0.025,
+  "swipe_min_dist": 0.08,
+  "edge_bottom_start_y": 0.93,
+  "edge_swipe_min_dist": 0.09,
+  "edge_swipe_max_ms": 700,
+  "cooldown_ms": 250,
+  "gestures": {
+    "1_long_press": "right_click",
+    "2_tap": "right_click",
+    "3_tap": "gta4l-osk toggle",
+    "3_swipe_up": "sh -c 'pgrep -u \"$(id -u)\" -x fuzzel >/dev/null && pkill -u \"$(id -u)\" -x fuzzel || exec fuzzel'",
+    "3_swipe_down": "gta4l-osk hide-or-iconify",
+    "3_swipe_right": "wtype -M alt -k Tab -m alt",
+    "3_swipe_left": "wtype -M alt -M shift -k Tab -m shift -m alt",
+    "edge_bottom_up": "gta4l-osk show",
+    "4_swipe_down": ""
+  }
+}

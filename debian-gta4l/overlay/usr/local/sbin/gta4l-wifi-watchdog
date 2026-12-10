@@ -1,0 +1,201 @@
+#!/bin/sh
+# SM-T500 24/7 Wi-Fi gateway connectivity watchdog.
+# Pings the local wlan0 default gateway (never external internet, avoiding ISP false positives).
+# Skips recovery if Wi-Fi is intentionally disabled or rfkill-blocked.
+set -eu
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+CONFIG="/etc/default/gta4l-wifi-watchdog"
+LOCK_FILE="/run/gta4l-wifi-watchdog.lock"
+FAIL_FILE="/run/gta4l-wifi-watchdog.fails"
+STATUS_FILE="/run/gta4l-wifi-watchdog.status"
+STATE_DIR="/var/lib/gta4l-wifi-watchdog"
+LAST_REBOOT_FILE="$STATE_DIR/last-reboot"
+
+cfg_val() {
+    [ -r "$CONFIG" ] || return 0
+    sed -n "s/^[[:space:]]*$1=[\"']\\{0,1\\}\\([^\"'#[:space:]]*\\).*/\\1/p" "$CONFIG" 2>/dev/null | tail -n 1
+}
+
+pos_int() {
+    case "$1" in
+        ''|*[!0-9]*) printf '%s\n' "$2" ;;
+        *) [ "$1" -ge "$3" ] && printf '%s\n' "$1" || printf '%s\n' "$2" ;;
+    esac
+}
+
+IFACE="$(cfg_val GTA4L_WIFI_IFACE)"
+[ -n "$IFACE" ] || IFACE=wlan0
+SOFT_FAILS="$(pos_int "$(cfg_val GTA4L_WIFI_SOFT_FAILS)" 3 1)"
+HARD_FAILS="$(pos_int "$(cfg_val GTA4L_WIFI_HARD_FAILS)" 6 2)"
+REBOOT_FAILS="$(pos_int "$(cfg_val GTA4L_WIFI_REBOOT_FAILS)" 15 3)"
+ALLOW_REBOOT="$(pos_int "$(cfg_val GTA4L_WIFI_ALLOW_REBOOT)" 1 0)"
+MIN_UPTIME_SEC="$(pos_int "$(cfg_val GTA4L_WIFI_MIN_UPTIME_SEC)" 1800 300)"
+REBOOT_COOLDOWN_SEC="$(pos_int "$(cfg_val GTA4L_WIFI_REBOOT_COOLDOWN_SEC)" 21600 600)"
+PING_COUNT="$(pos_int "$(cfg_val GTA4L_WIFI_PING_COUNT)" 3 1)"
+PING_TIMEOUT="$(pos_int "$(cfg_val GTA4L_WIFI_PING_TIMEOUT)" 3 1)"
+
+log_info() { logger -t gta4l-wifi-watchdog -p daemon.info "$*" 2>/dev/null || true; printf 'gta4l-wifi-watchdog: %s\n' "$*"; }
+log_warn() { logger -t gta4l-wifi-watchdog -p daemon.warning "$*" 2>/dev/null || true; printf 'gta4l-wifi-watchdog: %s\n' "$*" >&2; }
+log_err()  { logger -t gta4l-wifi-watchdog -p daemon.err "$*" 2>/dev/null || true; printf 'gta4l-wifi-watchdog: %s\n' "$*" >&2; }
+
+if [ "$SOFT_FAILS" -ge "$HARD_FAILS" ] || [ "$HARD_FAILS" -ge "$REBOOT_FAILS" ]; then
+    log_warn "invalid threshold order (soft=$SOFT_FAILS hard=$HARD_FAILS reboot=$REBOOT_FAILS); falling back to 3/6/15"
+    SOFT_FAILS=3
+    HARD_FAILS=6
+    REBOOT_FAILS=15
+fi
+
+write_status() {
+    printf '%s\n' "$1" > "$STATUS_FILE" 2>/dev/null || true
+    chmod 0644 "$STATUS_FILE" 2>/dev/null || true
+}
+
+read_fails() {
+    _f=0
+    if [ -r "$FAIL_FILE" ]; then
+        read -r _f < "$FAIL_FILE" 2>/dev/null || _f=0
+    fi
+    pos_int "$_f" 0 0
+}
+
+wifi_rfkill_blocked() {
+    for _rf in /sys/class/rfkill/rfkill*; do
+        [ -r "$_rf/type" ] || continue
+        [ "$(cat "$_rf/type" 2>/dev/null)" = "wlan" ] || continue
+        [ "$(cat "$_rf/soft" 2>/dev/null)" = "1" ] && return 0
+        [ "$(cat "$_rf/hard" 2>/dev/null)" = "1" ] && return 0
+    done
+    return 1
+}
+
+usb_rescue_up() {
+    ip link show dev usb0 2>/dev/null | grep -q 'LOWER_UP'
+}
+
+default_gw() {
+    ip -4 route show dev "$IFACE" default 2>/dev/null | awk '$1 == "default" && $2 == "via" { print $3; exit }'
+}
+
+uptime_secs() {
+    awk '{ printf "%d\n", $1 }' /proc/uptime 2>/dev/null || printf '0\n'
+}
+
+do_status() {
+    radio="$(nmcli -t -f WIFI general 2>/dev/null || printf unknown)"
+    gw="$(default_gw || true)"
+    fails="$(read_fails)"
+    usb="down"
+    usb_rescue_up && usb="up"
+    rf="unblocked"
+    wifi_rfkill_blocked && rf="blocked"
+    last_rb="never"
+    if [ -r "$LAST_REBOOT_FILE" ]; then
+        last_rb="$(cat "$LAST_REBOOT_FILE" 2>/dev/null || printf unknown)"
+    fi
+    last_st="none"
+    if [ -r "$STATUS_FILE" ]; then
+        last_st="$(cat "$STATUS_FILE" 2>/dev/null || printf none)"
+    fi
+    printf 'Interface      %s (radio=%s, rfkill=%s)\n' "$IFACE" "$radio" "$rf"
+    printf 'Gateway        %s\n' "${gw:-none}"
+    printf 'Failures       %s (soft=%s, hard=%s, reboot=%s allow=%s)\n' \
+        "$fails" "$SOFT_FAILS" "$HARD_FAILS" "$REBOOT_FAILS" "$ALLOW_REBOOT"
+    printf 'Guards         uptime=%ss/%ss, usb0=%s, cooldown=%ss, last_reboot=%s\n' \
+        "$(uptime_secs)" "$MIN_UPTIME_SEC" "$usb" "$REBOOT_COOLDOWN_SEC" "$last_rb"
+    printf 'Last check     %s\n' "$last_st"
+}
+
+do_check() {
+    if [ "$(id -u)" -ne 0 ]; then
+        log_err "check requires root (use sudo)"
+        exit 1
+    fi
+
+    exec 9>"$LOCK_FILE"
+    rc=0
+    flock -n -E 75 9 || rc=$?
+    if [ "$rc" -eq 75 ]; then
+        log_warn "another watchdog check is already running"
+        exit 0
+    elif [ "$rc" -ne 0 ]; then
+        log_err "flock failed on $LOCK_FILE (rc=$rc)"
+        exit "$rc"
+    fi
+
+    now_iso="$(date -Iseconds 2>/dev/null || date +%s)"
+    prev_fails="$(read_fails)"
+
+    radio="$(nmcli -t -f WIFI general 2>/dev/null || printf unknown)"
+    if [ "$radio" = "disabled" ] || wifi_rfkill_blocked; then
+        printf '0\n' > "$FAIL_FILE"
+        write_status "SKIP $now_iso reason=wifi-disabled-or-blocked fails=0"
+        exit 0
+    fi
+
+    gw="$(default_gw || true)"
+    if [ -n "$gw" ] && ping -n -I "$IFACE" -c "$PING_COUNT" -W "$PING_TIMEOUT" "$gw" >/dev/null 2>&1; then
+        printf '0\n' > "$FAIL_FILE"
+        if [ "$prev_fails" -gt 0 ]; then
+            log_info "recovered on $IFACE (gw $gw) after $prev_fails failure(s)"
+        fi
+        write_status "OK $now_iso gw=$gw fails=0"
+        exit 0
+    fi
+
+    fails=$((prev_fails + 1))
+    printf '%s\n' "$fails" > "$FAIL_FILE"
+    reason="gw-unreachable(${gw:-none})"
+    log_warn "$IFACE check failed ($fails): $reason"
+
+    if [ "$ALLOW_REBOOT" -eq 1 ] && [ "$fails" -ge "$REBOOT_FAILS" ]; then
+        up="$(uptime_secs)"
+        now_epoch="$(date +%s)"
+        last_rb=0
+        if [ -r "$LAST_REBOOT_FILE" ]; then
+            last_rb="$(pos_int "$(cat "$LAST_REBOOT_FILE" 2>/dev/null || printf 0)" 0 0)"
+        fi
+        if usb_rescue_up; then
+            log_warn "reboot suppressed at $fails failures: usb0 rescue link is up"
+        elif [ "$up" -lt "$MIN_UPTIME_SEC" ]; then
+            log_warn "reboot suppressed at $fails failures: uptime ${up}s < ${MIN_UPTIME_SEC}s"
+        elif [ "$last_rb" -gt "$now_epoch" ]; then
+            log_warn "reboot suppressed at $fails failures: clock earlier than last_reboot ($now_epoch < $last_rb)"
+        elif [ "$last_rb" -gt 0 ] && [ $((now_epoch - last_rb)) -lt "$REBOOT_COOLDOWN_SEC" ]; then
+            rem=$((REBOOT_COOLDOWN_SEC - (now_epoch - last_rb)))
+            log_warn "reboot suppressed at $fails failures: cooldown ${rem}s remaining"
+        else
+            mkdir -p "$STATE_DIR"
+            printf '%s\n' "$now_epoch" > "$LAST_REBOOT_FILE"
+            write_status "REBOOT $now_iso fails=$fails $reason"
+            log_err "$IFACE unreachable for $fails checks ($reason); triggering guarded reboot"
+            sync
+            exec systemctl reboot
+        fi
+    fi
+
+    action="none"
+    if [ "$fails" -eq "$SOFT_FAILS" ]; then
+        action="soft-reconnect"
+        log_warn "attempting soft reconnect on $IFACE"
+        nmcli -w 20 device connect "$IFACE" >/dev/null 2>&1 || true
+    elif [ "$fails" -ge "$HARD_FAILS" ] && [ $((fails % HARD_FAILS)) -eq 0 ]; then
+        action="hard-bounce"
+        log_warn "attempting disconnect/reconnect bounce on $IFACE"
+        nmcli -w 10 device disconnect "$IFACE" >/dev/null 2>&1 || true
+        sleep 3
+        nmcli -w 25 device connect "$IFACE" >/dev/null 2>&1 || true
+    fi
+
+    write_status "FAIL $now_iso fails=$fails $reason action=$action"
+}
+
+case "${1:-status}" in
+    check)  do_check ;;
+    status) do_status ;;
+    *)
+        echo "Usage: $0 {check|status}" >&2
+        exit 2
+        ;;
+esac

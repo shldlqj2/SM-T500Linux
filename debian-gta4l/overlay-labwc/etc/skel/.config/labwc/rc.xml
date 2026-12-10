@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <theme>
+    <font place="ActiveWindow">
+      <name>Noto Sans</name>
+      <size>13</size>
+    </font>
+    <font place="MenuItem">
+      <name>Noto Sans</name>
+      <size>14</size>
+    </font>
+  </theme>
+  <libinput>
+    <device category="touch">
+      <calibrationMatrix>-1 0 1 0 -1 1</calibrationMatrix>
+    </device>
+  </libinput>
+  <touch deviceName="Himax HX83102E Touchscreen" mapToOutput="DSI-1" mouseEmulation="no" />
+  <mouse>
+    <default />
+    <context name="Root">
+      <mousebind button="Left" action="Press">
+        <action name="None" />
+      </mousebind>
+      <mousebind button="Right" action="Press">
+        <action name="ShowMenu" menu="root-menu" />
+      </mousebind>
+    </context>
+  </mouse>
+  <keyboard>
+    <default />
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+    <keybind key="W-Down">
+      <action name="Iconify" />
+    </keybind>
+    <keybind key="W-Up">
+      <action name="ToggleMaximize" />
+    </keybind>
+    <keybind key="XF86MonBrightnessDown">
+      <action name="Execute" command="brightnessctl --class=backlight --device=5e94000.dsi.0 --min-value=45 set 5%-" />
+    </keybind>
+    <keybind key="XF86MonBrightnessUp">
+      <action name="Execute" command="brightnessctl --class=backlight --device=5e94000.dsi.0 --min-value=45 set +5%" />
+    </keybind>
+    <keybind key="XF86PowerOff">
+      <action name="Execute" command="gta4l-screen toggle" />
+    </keybind>
+  </keyboard>
+</labwc_config>

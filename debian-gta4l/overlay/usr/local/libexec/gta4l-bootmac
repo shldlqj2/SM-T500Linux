@@ -1,0 +1,100 @@
+#!/bin/sh
+set -eu
+
+serial=$(sed -n 's/.*[[:blank:]]androidboot\.serialno=\([^[:blank:]]*\).*/\1/p' /proc/cmdline)
+if [ -z "$serial" ]; then
+    serial=$(sed -n 's/^androidboot\.serialno=\([^[:blank:]]*\).*/\1/p' /proc/cmdline)
+fi
+if [ -z "$serial" ] && [ -r /sys/firmware/devicetree/base/serial-number ]; then
+    serial=$(tr -d '\000' </sys/firmware/devicetree/base/serial-number)
+fi
+if [ -z "$serial" ] && [ -r /etc/machine-id ]; then
+    serial=$(cat /etc/machine-id)
+fi
+[ -n "$serial" ] && [ "$serial" != uninitialized ] || exit 0
+
+mac_for() {
+    printf '%s:%s\n' "$1" "$serial" | sha256sum |
+        sed -n 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/p'
+}
+
+bluetooth_address() {
+    # btmgmt 5.82 needs pollable stdin even for noninteractive commands.
+    : | timeout -k 1s 2s btmgmt --index "$1" info 2>/dev/null |
+        awk '/^[[:space:]]*addr / {print $2; exit}'
+}
+
+configure_bluetooth() (
+    controller=$1
+    case "$controller" in hci[0-9]*) ;; *) return 0 ;; esac
+    index=${controller#hci}
+    case "$index" in *[!0-9]*) return 0 ;; esac
+    [ -e "/sys/class/bluetooth/$controller" ] || return 0
+    lock_dir=/run/lock/gta4l-bootmac
+    mkdir -m 0700 -- "$lock_dir" 2>/dev/null || true
+    [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] &&
+        [ "$(stat -c '%u:%a' -- "$lock_dir" 2>/dev/null)" = 0:700 ] || return 0
+    lock_path="$lock_dir/$controller.lock"
+    exec 9<>"$lock_path"
+    flock -w 35 9 || return 0
+    # The udev unit and BlueZ pre-start hook can see the same controller.
+    # Reprobe creates a new sysfs instance and permits another attempt.
+    instance=$(stat -Lc '%d:%i' "/sys/class/bluetooth/$controller") || return 0
+    if grep -Fxq -- "$instance" "$lock_path"; then
+        return 0
+    fi
+    addr=$(mac_for bluetooth)
+    configured=no
+    for try in 1 2; do
+        # BlueZ's info lists configured controllers. Preserve a valid address.
+        current=$(bluetooth_address "$index")
+        case "$current" in
+            ''|00:00:00:00:00:00) ;;
+            *)
+                configured=yes
+                break
+                ;;
+        esac
+        if output=$(: | timeout -k 1s 10s btmgmt --index "$index" public-addr "$addr" 2>&1); then
+            case "$output" in
+                *'Set Public Address complete'*)
+                    # The kernel acknowledges the address before UART setup finishes.
+                    for attempt in 1 2 3 4 5; do
+                        if [ "$(bluetooth_address "$index")" = "$addr" ]; then
+                            configured=yes
+                            break
+                        fi
+                        sleep 1
+                    done
+                    break
+                    ;;
+            esac
+        fi
+        [ "$try" -eq 2 ] || sleep 1
+    done
+    if [ "$configured" = yes ]; then
+        : | timeout -k 1s 5s btmgmt --index "$index" power on || true
+    else
+        echo "$controller: Bluetooth address fallback unavailable"
+    fi
+    printf '%s\n' "$instance" >> "$lock_path"
+)
+
+case "$1" in
+    wifi)
+        mkdir -p /run/NetworkManager/conf.d
+        printf '[connection-gta4l-wcn3990]\nmatch-device=driver:ath10k_snoc\nwifi.cloned-mac-address=%s\n' \
+            "$(mac_for wifi)" > /run/NetworkManager/conf.d/90-gta4l-bootmac.conf
+        ;;
+    bluetooth)
+        if [ "$#" -eq 2 ]; then
+            configure_bluetooth "$2"
+        else
+            for device in /sys/class/bluetooth/hci[0-9]*; do
+                [ -e "$device" ] || continue
+                configure_bluetooth "${device##*/}"
+            done
+        fi
+        ;;
+    *) exit 2 ;;
+esac

@@ -1,0 +1,14 @@
+# SM-T500 24/7 Wi-Fi gateway connectivity watchdog configuration.
+GTA4L_WIFI_IFACE=wlan0
+# With the default 2-minute timer:
+#   3 misses (~6 min)  -> soft reconnect (nmcli device connect)
+#   6 misses (~12 min) -> bounce link (disconnect + reconnect; repeats every 6 misses)
+#  15 misses (~30 min) -> single guarded reboot (6 h cooldown; skipped if usb0 is up)
+GTA4L_WIFI_SOFT_FAILS=3
+GTA4L_WIFI_HARD_FAILS=6
+GTA4L_WIFI_REBOOT_FAILS=15
+GTA4L_WIFI_ALLOW_REBOOT=1
+GTA4L_WIFI_MIN_UPTIME_SEC=1800
+GTA4L_WIFI_REBOOT_COOLDOWN_SEC=21600
+GTA4L_WIFI_PING_COUNT=3
+GTA4L_WIFI_PING_TIMEOUT=3

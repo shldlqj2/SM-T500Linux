@@ -1,0 +1,15 @@
+[Unit]
+Description=Quiesce the Galaxy Tab A7 ADSP sensor stack during sleep
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=gta4l-sensors-sleep
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/libexec/gta4l-sensors-sleep suspend
+ExecStop=/usr/local/libexec/gta4l-sensors-sleep resume
+
+[Install]
+RequiredBy=sleep.target

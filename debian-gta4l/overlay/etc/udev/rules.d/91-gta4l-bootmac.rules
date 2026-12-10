@@ -1,0 +1,1 @@
+SUBSYSTEM=="bluetooth", ACTION=="add", KERNEL=="hci[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gta4l-bootmac-bt@%k.service"

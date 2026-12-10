@@ -1,0 +1,3 @@
+# Keep XDG downloads pointed at ~/Downloads (bind-mounted to /mnt/data/Downloads)
+# even under ko_KR.UTF-8 so Korean desktop apps do not create a duplicate ~/다운로드.
+XDG_DOWNLOAD_DIR="$HOME/Downloads"

@@ -1,0 +1,1 @@
+SUBSYSTEM=="power_supply", ACTION=="add", KERNEL=="qcom-qg-battery", TAG+="systemd", ENV{SYSTEMD_WANTS}+="gta4l-battery-count.service"

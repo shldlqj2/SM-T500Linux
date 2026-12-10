@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+"""Append-only daily snapshot backup for SM-T500 microSD storage.
+
+Captures /etc, core ~/.hermes and ~/.codex state (excluding re-downloadable
+tools/caches/packages/.tmp), desktop/user systemd configs, ~/.ssh, gta4l-*
+scripts, and Debian package manifests into a root-only (0600) gzipped tar
+archive under /mnt/sdcard/backups/.
+
+Hardening highlights:
+- Traverses and opens the backup directory and output files via dirfd +
+  O_NOFOLLOW + fstat st_dev checks so a non-root owner of /mnt/sdcard cannot
+  redirect root opens via symlink/rename races.
+- Opens source regular files once with O_RDONLY | O_NOFOLLOW | O_NONBLOCK and
+  verifies (st_dev, st_ino) against lstat before reading.
+- Snapshots live SQLite WAL databases in read-only mode via backup() +
+  PRAGMA quick_check + serialize(), capping both on-disk (db + -wal) and
+  in-memory (page_count * page_size) sizes. Any SQLite fallback degrades the
+  recorded status from OK to WARN.
+- Aborts on mid-stream size mismatch of streamed large files rather than
+  continuing with a corrupt tar stream.
+- Verifies full gzip EOF/CRC32/ISIZE trailer via gzip.GzipFile after reading
+  every tar member, plus SHA-256 sidecar parity.
+- Strictly append-only: contains no file/directory deletion calls.
+"""
+
+from __future__ import annotations
+
+import datetime
+import errno
+import fcntl
+import grp
+import gzip
+import hashlib
+import io
+import os
+import pwd
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import syslog
+import tarfile
+import urllib.parse
+from pathlib import Path
+
+CONFIG_PATH = "/etc/default/gta4l-backup"
+LOCK_PATH = "/run/gta4l-backup.lock"
+SQLITE_MAGIC = b"SQLite format 3\x00"
+SQLITE_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+SKIP_NAMES = {".git", "__pycache__", "node_modules", ".mail-venv", "gateway.pid"}
+INLINE_MAX_BYTES = 4 * 1024 * 1024
+
+
+class ArchiveStreamError(RuntimeError):
+    """Raised when an error may have corrupted the active tar output stream."""
+
+
+def log_msg(level: int, text: str) -> None:
+    try:
+        syslog.openlog("gta4l-backup", syslog.LOG_PID, syslog.LOG_DAEMON)
+        syslog.syslog(level, text)
+    except OSError:
+        pass
+    stream = sys.stderr if level <= syslog.LOG_WARNING else sys.stdout
+    print(f"gta4l-backup: {text}", file=stream)
+
+
+def parse_config(path: str) -> dict[str, str]:
+    cfg: dict[str, str] = {
+        "GTA4L_BACKUP_MOUNT": "/mnt/sdcard",
+        "GTA4L_BACKUP_DIR": "/mnt/sdcard/backups",
+        "GTA4L_BACKUP_STATE_DIR": "/var/lib/gta4l-backup",
+        "GTA4L_BACKUP_HOME": "/home/debian",
+        "GTA4L_BACKUP_MIN_FREE_MIB": "5120",
+        "GTA4L_BACKUP_SQLITE_MAX_MIB": "128",
+        "GTA4L_BACKUP_WARN_COUNT": "60",
+        "GTA4L_BACKUP_WARN_MIB": "2048",
+    }
+    try:
+        raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return cfg
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        if k in cfg and v:
+            cfg[k] = v
+    return cfg
+
+
+def parse_pos_int(raw: str, default: int, minimum: int) -> int:
+    try:
+        val = int(raw, 10)
+        return val if val >= minimum else default
+    except ValueError:
+        return default
+
+
+def unescape_mount_field(field: str) -> str:
+    return (
+        field.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def mount_options(real_mount: str) -> set[str] | None:
+    opts: set[str] | None = None
+    try:
+        data = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in data.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if unescape_mount_field(parts[1]) == real_mount:
+            opts = set(parts[3].split(","))
+    return opts
+
+
+def human_mib(num_bytes: int) -> str:
+    mib = num_bytes / (1024.0 * 1024.0)
+    if mib >= 1024.0:
+        return f"{mib / 1024.0:.2f}GiB"
+    return f"{mib:.1f}MiB"
+
+
+def open_secure_subdir(mount_path: str, target_dir: str, root_dev: int) -> tuple[int, int]:
+    """Open target_dir strictly under mount_path using dirfd + O_NOFOLLOW.
+
+    Creates missing subdirectories as root (0700) and refuses any pre-existing
+    leaf/intermediate backup directory not owned by uid 0 so a non-root owner
+    of /mnt/sdcard cannot stage a symlink or spoofed directory.
+    Returns (backup_dir_fd, mount_dev).
+    """
+    real_mount = os.path.realpath(mount_path)
+    norm_target = os.path.normpath(target_dir)
+    if norm_target != real_mount and not norm_target.startswith(real_mount + os.sep):
+        raise ValueError(f"backup dir {target_dir} is not lexically under {real_mount}")
+
+    rel = os.path.relpath(norm_target, real_mount)
+    parts = [] if rel == "." else rel.split(os.sep)
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"invalid relative backup path: {rel}")
+
+    cur_fd = os.open(real_mount, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        mst = os.fstat(cur_fd)
+        if mst.st_dev == root_dev:
+            raise ValueError(f"{real_mount} shares device with /")
+        mount_dev = mst.st_dev
+
+        for part in parts:
+            try:
+                os.mkdir(part, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+            dst = os.fstat(cur_fd)
+            if dst.st_dev != mount_dev:
+                raise PermissionError(f"backup path component '{part}' crossed filesystem boundary")
+            if dst.st_uid != 0:
+                raise PermissionError(
+                    f"backup path component '{part}' is owned by uid {dst.st_uid}, expected root (0)"
+                )
+            os.fchown(cur_fd, 0, 0)
+            os.fchmod(cur_fd, 0o700)
+
+        return cur_fd, mount_dev
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def write_status_file(state_dir: str, line: str) -> None:
+    try:
+        os.makedirs(state_dir, mode=0o755, exist_ok=True)
+        dfd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(dfd)
+            if st.st_uid != 0:
+                raise PermissionError(f"{state_dir} owned by uid {st.st_uid}, expected 0")
+            os.fchmod(dfd, 0o755)
+            fd = os.open(
+                "last-status",
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=dfd,
+            )
+            try:
+                os.fchown(fd, 0, 0)
+                os.fchmod(fd, 0o644)
+                os.write(fd, (line + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        log_msg(syslog.LOG_WARNING, f"failed to update last-status: {exc}")
+
+
+def id_names(uid: int, gid: int) -> tuple[str, str]:
+    try:
+        uname = pwd.getpwuid(uid).pw_name
+    except KeyError:
+        uname = ""
+    try:
+        gname = grp.getgrgid(gid).gr_name
+    except KeyError:
+        gname = ""
+    return uname, gname
+
+
+def sqlite_wal_size(path: str) -> int:
+    total = 0
+    for sc in ("-wal", "-journal"):
+        try:
+            st = os.lstat(path + sc)
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+        except OSError:
+            pass
+    return total
+
+
+def snapshot_sqlite_bytes(path: str, max_bytes: int) -> bytes:
+    uri = f"file:{urllib.parse.quote(path, safe='/')}?mode=ro"
+    src = sqlite3.connect(uri, uri=True, timeout=15.0)
+    mem = sqlite3.connect(":memory:")
+    try:
+        page_size = int(src.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(src.execute("PRAGMA page_count").fetchone()[0])
+        if page_size <= 0 or page_size * page_count > max_bytes:
+            raise sqlite3.DatabaseError(
+                f"logical size {page_size * page_count} B exceeds limit {max_bytes} B"
+            )
+        max_pages = max(1, max_bytes // page_size)
+        mem.execute(f"PRAGMA page_size = {page_size}")
+        mem.execute(f"PRAGMA max_page_count = {max_pages}")
+
+        def _check_progress(_status: int, _remaining: int, total: int) -> None:
+            if total > max_pages:
+                raise sqlite3.DatabaseError(
+                    f"backup grew past limit ({total} > {max_pages} pages)"
+                )
+
+        src.backup(mem, pages=256, progress=_check_progress)
+        mem_ps = int(mem.execute("PRAGMA page_size").fetchone()[0])
+        mem_pc = int(mem.execute("PRAGMA page_count").fetchone()[0])
+        if mem_ps * mem_pc > max_bytes:
+            raise sqlite3.DatabaseError(
+                f"snapshot size {mem_ps * mem_pc} B exceeds limit {max_bytes} B"
+            )
+        row = mem.execute("PRAGMA quick_check").fetchone()
+        if not row or row[0] != "ok":
+            raise sqlite3.DatabaseError(f"quick_check failed: {row}")
+        return mem.serialize()
+    finally:
+        mem.close()
+        src.close()
+
+
+def add_bytes_member(
+    tar: tarfile.TarFile,
+    arcname: str,
+    data: bytes,
+    mode: int = 0o600,
+    uid: int = 0,
+    gid: int = 0,
+    mtime: float | None = None,
+) -> None:
+    info = tarfile.TarInfo(name=arcname.lstrip("/"))
+    info.size = len(data)
+    info.mode = stat.S_IMODE(mode)
+    info.uid = uid
+    info.gid = gid
+    info.uname, info.gname = id_names(uid, gid)
+    info.mtime = int(mtime if mtime is not None else datetime.datetime.now().timestamp())
+    tar.addfile(info, io.BytesIO(data))
+
+
+def capture_cmd(argv: list[str]) -> bytes:
+    try:
+        proc = subprocess.run(argv, capture_output=True, timeout=30, check=False)
+        if proc.returncode == 0:
+            return proc.stdout
+        return proc.stdout + b"\n# stderr:\n" + proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"# command failed ({argv}): {exc}\n".encode("utf-8")
+
+
+def sort_key_sqlite_first(entry_name: str) -> tuple[int, str]:
+    for sc in SQLITE_SIDECARS:
+        if entry_name.endswith(sc):
+            return (1, entry_name)
+    return (0, entry_name)
+
+
+def add_single_path(
+    tar: tarfile.TarFile,
+    full_path: str,
+    stats: dict[str, int],
+    warnings: list[str],
+    sqlite_ok: list[str],
+    sqlite_max_bytes: int,
+    atomic_dbs: set[str],
+) -> None:
+    try:
+        st = os.lstat(full_path)
+    except FileNotFoundError:
+        stats["skipped"] += 1
+        return
+    except OSError as exc:
+        warnings.append(f"lstat {full_path}: {exc}")
+        stats["skipped"] += 1
+        return
+
+    name = os.path.basename(full_path)
+    if name in SKIP_NAMES or name.endswith(".lock") or name.endswith(".pyc"):
+        stats["skipped"] += 1
+        return
+
+    if (
+        stat.S_ISSOCK(st.st_mode)
+        or stat.S_ISFIFO(st.st_mode)
+        or stat.S_ISBLK(st.st_mode)
+        or stat.S_ISCHR(st.st_mode)
+    ):
+        stats["skipped"] += 1
+        return
+
+    for sc in SQLITE_SIDECARS:
+        if full_path.endswith(sc) and full_path[: -len(sc)] in atomic_dbs:
+            stats["skipped"] += 1
+            return
+
+    arcname = full_path.lstrip("/")
+    if not stat.S_ISREG(st.st_mode):
+        try:
+            tar.add(full_path, arcname=arcname, recursive=False)
+            stats["other"] += 1
+        except FileNotFoundError:
+            stats["skipped"] += 1
+        except OSError as exc:
+            warnings.append(f"add {full_path}: {exc}")
+            stats["skipped"] += 1
+        return
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        src_fd = os.open(full_path, flags)
+    except FileNotFoundError:
+        stats["skipped"] += 1
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            warnings.append(f"refused symlink race on {full_path}")
+        else:
+            warnings.append(f"open {full_path}: {exc}")
+        stats["skipped"] += 1
+        return
+
+    try:
+        fst = os.fstat(src_fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            warnings.append(f"file replaced during open: {full_path}")
+            stats["skipped"] += 1
+            return
+
+        header = os.pread(src_fd, 16, 0) if fst.st_size >= 16 else b""
+        if full_path.endswith(SQLITE_SUFFIXES) and header == SQLITE_MAGIC:
+            stats["sqlite_total"] += 1
+            combined_size = fst.st_size + sqlite_wal_size(full_path)
+            if combined_size > sqlite_max_bytes:
+                stats["sqlite_fallback"] += 1
+                warnings.append(
+                    f"sqlite exceeds cap ({human_mib(combined_size)} > {human_mib(sqlite_max_bytes)}), raw copy: {full_path}"
+                )
+            else:
+                payload: bytes | None = None
+                try:
+                    payload = snapshot_sqlite_bytes(full_path, sqlite_max_bytes)
+                    post_st = os.lstat(full_path)
+                    if not stat.S_ISREG(post_st.st_mode) or (post_st.st_dev, post_st.st_ino) != (fst.st_dev, fst.st_ino):
+                        payload = None
+                        raise OSError("database path replaced during snapshot")
+                except (sqlite3.Error, MemoryError, OSError) as exc:
+                    payload = None
+                    stats["sqlite_fallback"] += 1
+                    warnings.append(f"sqlite fallback raw copy {full_path}: {exc}")
+                if payload is not None:
+                    try:
+                        add_bytes_member(
+                            tar,
+                            arcname,
+                            payload,
+                            mode=fst.st_mode,
+                            uid=fst.st_uid,
+                            gid=fst.st_gid,
+                            mtime=fst.st_mtime,
+                        )
+                    except OSError as exc:
+                        raise ArchiveStreamError(
+                            f"failed writing sqlite member to archive ({full_path}): {exc}"
+                        ) from exc
+                    atomic_dbs.add(full_path)
+                    sqlite_ok.append(f"{full_path} ({len(payload)} B)")
+                    stats["sqlite_ok"] += 1
+                    stats["files"] += 1
+                    return
+
+        with os.fdopen(src_fd, "rb") as fh:
+            src_fd = -1
+            info = tar.gettarinfo(arcname=arcname, fileobj=fh)
+            if info.islnk() or info.issym():
+                tar.addfile(info)
+                stats["other"] += 1
+                return
+            if fst.st_size <= INLINE_MAX_BYTES:
+                data = fh.read()
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            else:
+                info.size = fst.st_size
+                try:
+                    tar.addfile(info, fh)
+                except (OSError, EOFError) as exc:
+                    raise ArchiveStreamError(
+                        f"streamed file changed or failed mid-archive ({full_path}): {exc}"
+                    ) from exc
+            stats["files"] += 1
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+
+
+def add_tree(
+    tar: tarfile.TarFile,
+    root_path: str,
+    exclude_rel: set[str],
+    stats: dict[str, int],
+    warnings: list[str],
+    sqlite_ok: list[str],
+    sqlite_max_bytes: int,
+) -> None:
+    if not os.path.lexists(root_path):
+        return
+    st_root = os.lstat(root_path)
+    if not stat.S_ISDIR(st_root.st_mode):
+        add_single_path(tar, root_path, stats, warnings, sqlite_ok, sqlite_max_bytes, set())
+        return
+
+    atomic_dbs: set[str] = set()
+
+    def _on_walk_error(exc: OSError) -> None:
+        warnings.append(f"walk {getattr(exc, 'filename', root_path)}: {exc}")
+        stats["skipped"] += 1
+
+    for dirpath, dirnames, filenames in os.walk(
+        root_path, topdown=True, onerror=_on_walk_error, followlinks=False
+    ):
+        rel_dir = os.path.relpath(dirpath, root_path)
+        if rel_dir == ".":
+            rel_dir = ""
+        try:
+            tar.add(dirpath, arcname=dirpath.lstrip("/"), recursive=False)
+            stats["dirs"] += 1
+        except OSError as exc:
+            warnings.append(f"dir {dirpath}: {exc}")
+
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            rel = f"{rel_dir}/{d}" if rel_dir else d
+            full = os.path.join(dirpath, d)
+            if d in SKIP_NAMES or rel in exclude_rel:
+                stats["skipped"] += 1
+                continue
+            if os.path.islink(full):
+                add_single_path(tar, full, stats, warnings, sqlite_ok, sqlite_max_bytes, atomic_dbs)
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames, key=sort_key_sqlite_first):
+            rel = f"{rel_dir}/{fn}" if rel_dir else fn
+            if rel in exclude_rel:
+                stats["skipped"] += 1
+                continue
+            add_single_path(
+                tar,
+                os.path.join(dirpath, fn),
+                stats,
+                warnings,
+                sqlite_ok,
+                sqlite_max_bytes,
+                atomic_dbs,
+            )
+
+
+def verify_archive(
+    archive_name: str,
+    *,
+    require_sha256: bool = True,
+    dir_fd: int | None = None,
+) -> tuple[str, int]:
+    """Compute SHA-256 and validate every tar member plus full gzip EOF/CRC32."""
+    open_kwargs = {"dir_fd": dir_fd} if dir_fd is not None else {}
+    digest = hashlib.sha256()
+    raw_fd = os.open(archive_name, os.O_RDONLY | os.O_NOFOLLOW, **open_kwargs)
+    with os.fdopen(raw_fd, "rb") as fh:
+        while True:
+            chunk = fh.read(262144)
+            if not chunk:
+                break
+            digest.update(chunk)
+    hex_digest = digest.hexdigest()
+
+    member_count = 0
+    gz_fd = os.open(archive_name, os.O_RDONLY | os.O_NOFOLLOW, **open_kwargs)
+    with os.fdopen(gz_fd, "rb") as raw_fh:
+        with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tar:
+                for member in tar:
+                    member_count += 1
+                    if member.isfile():
+                        extracted = tar.extractfile(member)
+                        if extracted is not None:
+                            while extracted.read(262144):
+                                pass
+            # Drain remaining uncompressed tar zero-padding to force gzip CRC32/ISIZE check at EOF.
+            while gz.read(262144):
+                pass
+        if raw_fh.read(1):
+            raise ValueError("unexpected trailing bytes after gzip EOF")
+
+    sidecar = archive_name + ".sha256"
+    try:
+        s_fd = os.open(sidecar, os.O_RDONLY | os.O_NOFOLLOW, **open_kwargs)
+    except FileNotFoundError:
+        if require_sha256:
+            raise FileNotFoundError(f"missing required checksum sidecar: {sidecar}")
+        return hex_digest, member_count
+
+    with os.fdopen(s_fd, "r", encoding="utf-8", errors="replace") as sfh:
+        parts = sfh.read().strip().split()
+    if not parts or len(parts[0]) != 64:
+        raise ValueError(f"malformed checksum sidecar: {sidecar}")
+    expected = parts[0]
+    if expected.lower() != hex_digest.lower():
+        raise ValueError(f"SHA-256 mismatch: expected {expected}, got {hex_digest}")
+
+    return hex_digest, member_count
+
+
+def cmd_run(cfg: dict[str, str]) -> int:
+    if os.geteuid() != 0:
+        log_msg(syslog.LOG_ERR, "run requires root (use sudo)")
+        return 1
+
+    lock_fd = os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log_msg(syslog.LOG_WARNING, "another backup run is already in progress; exiting")
+        os.close(lock_fd)
+        return 1
+
+    state_dir = cfg["GTA4L_BACKUP_STATE_DIR"]
+    mount = cfg["GTA4L_BACKUP_MOUNT"]
+    backup_dir = cfg["GTA4L_BACKUP_DIR"]
+    home = cfg["GTA4L_BACKUP_HOME"]
+    min_free_mib = parse_pos_int(cfg["GTA4L_BACKUP_MIN_FREE_MIB"], 5120, 128)
+    sqlite_max_mib = parse_pos_int(cfg["GTA4L_BACKUP_SQLITE_MAX_MIB"], 128, 1)
+    warn_count = parse_pos_int(cfg["GTA4L_BACKUP_WARN_COUNT"], 60, 1)
+    warn_mib = parse_pos_int(cfg["GTA4L_BACKUP_WARN_MIB"], 2048, 64)
+    now = datetime.datetime.now().astimezone()
+    iso_now = now.isoformat(timespec="seconds")
+    backup_dfd = -1
+
+    try:
+        real_mount = os.path.realpath(mount)
+        if not os.path.ismount(real_mount):
+            msg = f"SKIP {iso_now} reason=not-mounted mount={mount}"
+            write_status_file(state_dir, msg)
+            log_msg(syslog.LOG_ERR, f"{mount} is not mounted; refusing to write to rootfs")
+            return 1
+
+        root_dev = os.stat("/").st_dev
+        opts = mount_options(real_mount)
+        if opts is None or "rw" not in opts or "ro" in opts:
+            msg = f"SKIP {iso_now} reason=not-rw mount={mount}"
+            write_status_file(state_dir, msg)
+            log_msg(syslog.LOG_ERR, f"{mount} is not mounted read-write; refusing backup")
+            return 1
+
+        backup_dfd, _ = open_secure_subdir(real_mount, backup_dir, root_dev)
+
+        vfs = os.fstatvfs(backup_dfd)
+        avail_bytes = vfs.f_bavail * vfs.f_frsize
+        if avail_bytes < min_free_mib * 1024 * 1024:
+            msg = f"SKIP {iso_now} reason=low-space avail={human_mib(avail_bytes)} min={min_free_mib}MiB"
+            write_status_file(state_dir, msg)
+            log_msg(
+                syslog.LOG_ERR,
+                f"insufficient space on {mount}: {human_mib(avail_bytes)} < {min_free_mib} MiB",
+            )
+            return 1
+
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+        basename = f"gta4l-backup-{stamp}.tar.gz"
+        sha_basename = basename + ".sha256"
+
+        stats = {
+            "files": 0,
+            "dirs": 0,
+            "other": 0,
+            "skipped": 0,
+            "sqlite_total": 0,
+            "sqlite_ok": 0,
+            "sqlite_fallback": 0,
+        }
+        warnings: list[str] = []
+        sqlite_ok: list[str] = []
+        sqlite_max_bytes = sqlite_max_mib * 1024 * 1024
+
+        fd = os.open(
+            basename,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=backup_dfd,
+        )
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as raw_fh:
+                fd = -1
+                with tarfile.open(fileobj=raw_fh, mode="w:gz", compresslevel=6) as tar:
+                    add_tree(tar, "/etc", set(), stats, warnings, sqlite_ok, sqlite_max_bytes)
+
+                    hermes_excludes = {
+                        "tools",
+                        "hermes-agent",
+                        "cache",
+                        "installs",
+                        "backups",
+                        "logs",
+                        "audio_cache",
+                        "image_cache",
+                        ".curator_backups",
+                    }
+                    add_tree(
+                        tar,
+                        os.path.join(home, ".hermes"),
+                        hermes_excludes,
+                        stats,
+                        warnings,
+                        sqlite_ok,
+                        sqlite_max_bytes,
+                    )
+
+                    codex_excludes = {
+                        "packages",
+                        "cache",
+                        "tmp",
+                        ".tmp",
+                        "vendor_imports",
+                        "plugins/cache",
+                    }
+                    add_tree(
+                        tar,
+                        os.path.join(home, ".codex"),
+                        codex_excludes,
+                        stats,
+                        warnings,
+                        sqlite_ok,
+                        sqlite_max_bytes,
+                    )
+
+                    for rel_cfg in (
+                        ".config/systemd/user",
+                        ".config/labwc",
+                        ".config/mpv",
+                        ".config/waybar",
+                        ".config/fcitx5",
+                        ".config/user-dirs.dirs",
+                        ".config/user-dirs.conf",
+                        ".ssh",
+                    ):
+                        add_tree(
+                            tar,
+                            os.path.join(home, rel_cfg),
+                            set(),
+                            stats,
+                            warnings,
+                            sqlite_ok,
+                            sqlite_max_bytes,
+                        )
+
+                    for bin_dir in ("/usr/local/bin", "/usr/local/sbin", "/usr/local/libexec"):
+                        if os.path.isdir(bin_dir):
+                            for entry in sorted(os.listdir(bin_dir)):
+                                if entry.startswith("gta4l-"):
+                                    add_single_path(
+                                        tar,
+                                        os.path.join(bin_dir, entry),
+                                        stats,
+                                        warnings,
+                                        sqlite_ok,
+                                        sqlite_max_bytes,
+                                        set(),
+                                    )
+
+                    add_bytes_member(tar, "meta/apt-mark-manual.txt", capture_cmd(["apt-mark", "showmanual"]))
+                    add_bytes_member(tar, "meta/dpkg-selections.txt", capture_cmd(["dpkg", "--get-selections"]))
+                    if os.path.isfile("/etc/fstab"):
+                        add_bytes_member(tar, "meta/fstab.txt", Path("/etc/fstab").read_bytes())
+
+                    manifest_lines = [
+                        f"timestamp={iso_now}",
+                        f"hostname={socket.gethostname()}",
+                        f"kernel={os.uname().release}",
+                        f"archive={basename}",
+                        f"files={stats['files']}",
+                        f"dirs={stats['dirs']}",
+                        f"other={stats['other']}",
+                        f"skipped={stats['skipped']}",
+                        f"sqlite_atomic={stats['sqlite_ok']}/{stats['sqlite_total']}",
+                        f"sqlite_fallback={stats['sqlite_fallback']}",
+                        f"warnings={len(warnings)}",
+                        "",
+                        "[sqlite_atomic_snapshots]",
+                        *sqlite_ok,
+                        "",
+                        "[warnings]",
+                        *warnings,
+                        "",
+                    ]
+                    add_bytes_member(tar, "meta/MANIFEST.txt", "\n".join(manifest_lines).encode("utf-8"))
+                raw_fh.flush()
+                os.fsync(raw_fh.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        hex_digest, member_count = verify_archive(basename, require_sha256=False, dir_fd=backup_dfd)
+        sha_fd = os.open(
+            sha_basename,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=backup_dfd,
+        )
+        try:
+            os.fchown(sha_fd, 0, 0)
+            os.fchmod(sha_fd, 0o600)
+            os.write(sha_fd, f"{hex_digest}  {basename}\n".encode("utf-8"))
+            os.fsync(sha_fd)
+        finally:
+            os.close(sha_fd)
+        os.fsync(backup_dfd)
+
+        archive_size = os.stat(basename, dir_fd=backup_dfd, follow_symlinks=False).st_size
+        all_names = [
+            f
+            for f in sorted(os.listdir(backup_dfd))
+            if f.startswith("gta4l-backup-") and f.endswith(".tar.gz")
+        ]
+        total_bytes = 0
+        count = 0
+        for name in all_names:
+            st_item = os.stat(name, dir_fd=backup_dfd, follow_symlinks=False)
+            if stat.S_ISREG(st_item.st_mode):
+                total_bytes += st_item.st_size
+                count += 1
+
+        state_word = "WARN" if (stats["sqlite_fallback"] > 0 or warnings) else "OK"
+        status_line = (
+            f"{state_word} {iso_now} size={human_mib(archive_size)} files={stats['files']} "
+            f"members={member_count} sqlite={stats['sqlite_ok']}/{stats['sqlite_total']} "
+            f"warn={len(warnings)} count={count} total={human_mib(total_bytes)} "
+            f"file={basename} sha256={hex_digest[:12]}"
+        )
+        write_status_file(state_dir, status_line)
+        log_msg(syslog.LOG_WARNING if state_word == "WARN" else syslog.LOG_INFO, status_line)
+
+        if warnings:
+            log_msg(syslog.LOG_WARNING, f"{len(warnings)} non-fatal warning(s); first: {warnings[0]}")
+        if count > warn_count or total_bytes > warn_mib * 1024 * 1024:
+            log_msg(
+                syslog.LOG_WARNING,
+                f"advisory: {count} snapshots using {human_mib(total_bytes)} in {backup_dir} "
+                f"(thresholds: {warn_count} files / {warn_mib} MiB; append-only, prune manually if desired)",
+            )
+        return 0
+    except Exception as exc:
+        msg = f"FAIL {iso_now} error={type(exc).__name__}"
+        write_status_file(state_dir, msg)
+        log_msg(syslog.LOG_ERR, f"backup failed: {exc}")
+        return 1
+    finally:
+        if backup_dfd >= 0:
+            os.close(backup_dfd)
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def cmd_status(cfg: dict[str, str]) -> int:
+    status_path = os.path.join(cfg["GTA4L_BACKUP_STATE_DIR"], "last-status")
+    if os.path.isfile(status_path):
+        print(Path(status_path).read_text(encoding="utf-8", errors="replace").strip())
+        return 0
+    print("no backup recorded yet")
+    return 0
+
+
+def cmd_list(cfg: dict[str, str]) -> int:
+    backup_dir = cfg["GTA4L_BACKUP_DIR"]
+    try:
+        dfd = os.open(backup_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        print(f"backup directory not present: {backup_dir}")
+        return 0
+    except PermissionError:
+        print(f"permission denied reading {backup_dir} (run with sudo)", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"cannot open {backup_dir}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        entries = sorted(
+            f for f in os.listdir(dfd) if f.startswith("gta4l-backup-") and f.endswith(".tar.gz")
+        )
+        total = 0
+        count = 0
+        for name in entries:
+            st_item = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            if not stat.S_ISREG(st_item.st_mode):
+                continue
+            total += st_item.st_size
+            count += 1
+            print(f"{human_mib(st_item.st_size):>9}  {name}")
+        print(f"Total: {count} snapshot(s), {human_mib(total)}")
+        return 0
+    finally:
+        os.close(dfd)
+
+
+def main(argv: list[str]) -> int:
+    cfg = parse_config(CONFIG_PATH)
+    action = argv[1] if len(argv) > 1 else "status"
+    if action == "run" and len(argv) == 2:
+        return cmd_run(cfg)
+    if action == "status" and len(argv) == 2:
+        return cmd_status(cfg)
+    if action == "list" and len(argv) == 2:
+        return cmd_list(cfg)
+    if action == "verify" and len(argv) in (3, 4):
+        require_sha = True
+        target = argv[2]
+        if len(argv) == 4:
+            if argv[2] == "--no-sha256":
+                require_sha = False
+                target = argv[3]
+            else:
+                print("Usage: gta4l-backup verify [--no-sha256] <archive>", file=sys.stderr)
+                return 2
+        try:
+            hex_digest, members = verify_archive(target, require_sha256=require_sha)
+            print(f"OK {target} members={members} sha256={hex_digest}")
+            return 0
+        except Exception as exc:
+            print(f"FAIL {target}: {exc}", file=sys.stderr)
+            return 1
+    print("Usage: gta4l-backup {run|status|list|verify [--no-sha256] <archive>}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

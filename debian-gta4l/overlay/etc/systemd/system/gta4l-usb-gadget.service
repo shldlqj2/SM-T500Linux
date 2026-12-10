@@ -1,0 +1,13 @@
+[Unit]
+Description=Galaxy Tab A7 USB rescue Ethernet
+Wants=systemd-networkd.service
+After=systemd-networkd.service systemd-modules-load.service
+RequiresMountsFor=/sys/kernel/config
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/gta4l-usb-gadget
+ExecStart=/usr/local/sbin/gta4l-usb-gadget
+
+[Install]
+WantedBy=multi-user.target

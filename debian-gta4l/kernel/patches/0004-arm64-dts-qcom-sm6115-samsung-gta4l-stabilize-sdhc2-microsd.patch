@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SM-T500 Debian Port <debian-gta4l@local>
+Date: Tue, 08 Dec 2026 20:58:32 +0900
+Subject: [PATCH] arm64: dts: qcom: sm6115-samsung-gta4l: stabilize microSD pads
+
+Stock SM-T500 dtbo.img entry 13, fragment@48, identifies SDHC2 as
+the sole consumer of the L7A vdd-io-bias-supply, at 1.256 V and
+0-6 mA. Keep this rail enabled at the stock voltage.
+
+Match the stock boot.img base DTB's sdc2_data_on (16 mA) and
+sdc2_data_off (4 mA) settings. Candidate A combines the bias supply
+and data pad changes to test the stock electrical configuration.
+
+Limit protocol probing to SD on the removable microSD slot.
+
+Signed-off-by: SM-T500 Debian Port <debian-gta4l@local>
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts b/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts
+index 7b2e45358..b4cd0b87b 100644
+--- a/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts
++++ b/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts
+@@ -422,8 +422,9 @@ pm6125_l6a: l6 {
+ 		};
+ 
+ 		pm6125_l7a: l7 {
+-			regulator-min-microvolt = <1200000>;
+-			regulator-max-microvolt = <1304000>;
++			regulator-min-microvolt = <1256000>;
++			regulator-max-microvolt = <1256000>;
++			regulator-always-on;
+ 		};
+ 
+ 		pm6125_l8a: l8 {
+@@ -557,6 +558,10 @@ cd-pins {
+ 		drive-strength = <2>;
+ 		bias-disable;
+ 	};
++
++	data-pins {
++		drive-strength = <4>;
++	};
+ };
+ 
+ &sdc2_state_on {
+@@ -566,6 +571,10 @@ cd-pins {
+ 		drive-strength = <2>;
+ 		bias-pull-up;
+ 	};
++
++	data-pins {
++		drive-strength = <16>;
++	};
+ };
+ 
+ &sdhc_2 {
+@@ -578,6 +587,9 @@ &sdhc_2 {
+ 	vmmc-supply = <&pm6125_l22a>;
+ 	vqmmc-supply = <&pm6125_l5a>;
+ 
++	no-sdio;
++	no-mmc;
++
+ 	status = "okay";
+ };
+ 

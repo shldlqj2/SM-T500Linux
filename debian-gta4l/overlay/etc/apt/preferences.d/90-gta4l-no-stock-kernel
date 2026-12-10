@@ -1,0 +1,4 @@
+Explanation: SM-T500 (gta4l) boots a custom kernel flashed directly to the boot partition; block Debian stock linux-image-* packages so apt cannot pull them into /boot.
+Package: linux-image-*
+Pin: version *
+Pin-Priority: -1

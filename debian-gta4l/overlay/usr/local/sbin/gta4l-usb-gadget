@@ -1,0 +1,84 @@
+#!/bin/sh
+# Present a single USB Ethernet function so both host and tablet use one link.
+set -eu
+
+gadget=/sys/kernel/config/usb_gadget/gta4l-rescue
+protocol=${GTA4L_USB_PROTOCOL:-rndis}
+case "$protocol" in
+    rndis) product=0x0104 ;;
+    ncm)   product=0x0105 ;;
+    *) echo "Unsupported GTA4L USB protocol: $protocol" >&2; exit 1 ;;
+esac
+
+host_mode() {
+    for role in /sys/class/usb_role/*/role; do
+        [ -r "$role" ] || continue
+        [ "$(cat "$role")" != host ] || return 0
+    done
+    return 1
+}
+
+if host_mode; then
+    echo "USB is in host mode; skipping gadget setup"
+    exit 0
+fi
+
+udc=
+for device in /sys/class/udc/*; do
+    [ -e "$device" ] || continue
+    udc=${device##*/}
+    break
+done
+if [ -z "$udc" ]; then
+    echo "No USB device controller available; skipping gadget setup"
+    exit 0
+fi
+
+if [ ! -d /sys/kernel/config/usb_gadget ]; then
+    modprobe libcomposite
+fi
+mkdir -p "$gadget"
+cd "$gadget"
+if [ -n "$(cat UDC)" ]; then
+    exit 0
+fi
+# The protocol is chosen once per boot. Configfs starts empty on reboot.
+for link in configs/c.1/*.*; do
+    if [ -L "$link" ] && [ "$link" != "configs/c.1/$protocol.usb0" ]; then
+        echo "Reboot to change the GTA4L USB gadget protocol" >&2
+        exit 1
+    fi
+done
+
+echo 0x1d6b > idVendor
+echo "$product" > idProduct
+echo 0x0200 > bcdUSB
+echo 0xEF > bDeviceClass
+echo 0x02 > bDeviceSubClass
+echo 0x01 > bDeviceProtocol
+mkdir -p strings/0x409 configs/c.1/strings/0x409 "functions/$protocol.usb0"
+echo Samsung > strings/0x409/manufacturer
+echo "SM-T500 Debian USB rescue" > strings/0x409/product
+echo 'USB rescue network' > configs/c.1/strings/0x409/configuration
+if [ ! -L "configs/c.1/$protocol.usb0" ]; then
+    # Set the addresses before the function is linked into the configuration.
+    echo 02:16:42:00:00:01 > "functions/$protocol.usb0/dev_addr"
+    echo 02:16:42:00:00:02 > "functions/$protocol.usb0/host_addr"
+    ln -s "functions/$protocol.usb0" configs/c.1/
+fi
+if [ "$protocol" = rndis ]; then
+    echo 1 > os_desc/use
+    echo 0xcd > os_desc/b_vendor_code
+    echo MSFT100 > os_desc/qw_sign
+    echo RNDIS > functions/rndis.usb0/os_desc/interface.rndis/compatible_id
+    echo 5162001 > functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id
+    [ -L os_desc/c.1 ] || ln -s configs/c.1 os_desc/
+fi
+
+# The UDC can disappear if the cable changes role during setup.
+if ! printf '%s\n' "$udc" > UDC; then
+    if host_mode || [ ! -e "/sys/class/udc/$udc" ]; then
+        exit 0
+    fi
+    exit 1
+fi

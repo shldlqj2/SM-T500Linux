@@ -1,0 +1,3 @@
+# Persistent boot profile for gta4l-perf.service.
+# Options: performance (default, stepped thermal hysteresis), max, balanced, powersave
+GTA4L_PERF_PROFILE=performance

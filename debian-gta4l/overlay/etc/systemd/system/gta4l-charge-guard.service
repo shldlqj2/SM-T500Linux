@@ -1,0 +1,11 @@
+[Unit]
+Description=SM-T500 battery passthrough guard (hold charge between START and STOP percent)
+Documentation=file:///etc/default/gta4l-charge
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gta4l-charge apply
+
+[Install]
+WantedBy=multi-user.target

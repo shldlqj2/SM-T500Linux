@@ -1,0 +1,36 @@
+# Large stock firmware, LineageOS archive, and device backups (sensitive/proprietary)
+OriginalOS/
+lineage-*.zip
+backups/
+
+# Proprietary extracted firmware and large build outputs
+debian-gta4l/firmware/
+debian-gta4l/out/
+
+# Nested upstream git repositories (tracked via patches/configs under debian-gta4l/)
+linux-gta4l/
+u-boot-gta4l/
+pmaports-gta4l/
+
+# Large binary images and archives
+*.img
+*.img.gz
+*.simg
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.md5
+*.bin
+*.mbn
+*.mdt
+*.fsm
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# External hardware reference images and local cleanup log (kept locally only)
+images/
+remove_target.md

@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SM-T500 Debian Port <debian-gta4l@local>
+Date: Sun, 6 Dec 2026 14:40:00 +0900
+Subject: [PATCH] Input: himax-hx83102e-spi: support 1K-header firmware images
+
+Newer Samsung Galaxy Tab A7 (SM-T500) Himax HX83102E touch firmware images
+(Himax_firmware_lide_hsd.bin, Himax_firmware_djn_jdi.bin, and
+Himax_firmware_tianma_tianma.bin) prepend a 1 KiB (0x400) mapcode header
+whose 16-byte descriptor entries carry magic byte 0x87 at offset 14 and an
+8-bit additive checksum of zero. In these images the zero-flash partition
+table resides at 0x10400 (advertised by map code 0x00000a00) rather than
+0x10000, while bytes at 0x10000 are zeroed, causing hx_fw_parse_partitions()
+to fail with "bad partition count 0" (-EINVAL) and leaving touch dead.
+
+Detect the 1 KiB header, locate the partition table offset via map code
+0x00000a00 (and optional FW/CFG version offsets via 0x10000100/0x10000600),
+and fall back to the legacy 0x10000 offset for images without a 1 KiB
+header.
+
+Signed-off-by: SM-T500 Debian Port <debian-gta4l@local>
+---
+--- a/drivers/input/touchscreen/himax-hx83102e-spi.c
++++ b/drivers/input/touchscreen/himax-hx83102e-spi.c
+@@ -87,6 +87,11 @@
+ 
+ /* Zero flash image layout */
+ #define HX_FW_CFG_TABLE			0x10000
++#define HX_FW_1K_HEADER_LEN		0x400
++#define HX_FW_1K_MAGIC			0x87
++#define HX_FW_MAP_CFG_TABLE		0x00000a00
++#define HX_FW_MAP_FW_VER		0x10000100
++#define HX_FW_MAP_CFG_VER		0x10000600
+ #define HX_FW_PART_ENTRY_LEN		16
+ #define HX_FW_MAIN_LEN			0xc000
+ #define HX_FW_FIXED_MIN_LEN		0xe600
+@@ -160,6 +165,8 @@
+ 	u32 cfg_sram;
+ 	u32 cfg_len;
+ 	u32 cfg_crc;
++	u32 fw_ver_offset;
++	u32 cfg_ver_offset;
+ 	unsigned int fw_tries;
+ 
+ 	/* The panel is up and the controller is supposed to be working */
+@@ -644,17 +651,68 @@
+  * the others are pieces of the configuration, which are assembled into one
+  * DSRAM block and written in a single go (vendor's himax_zf_part_info()).
+  */
+-static int hx_fw_parse_partitions(struct hx_ts *ts)
++static bool hx_fw_1k_entry_valid(const u8 *ent)
++{
++	u8 sum = 0;
++	int i;
++
++	if (ent[14] != HX_FW_1K_MAGIC)
++		return false;
++
++	for (i = 0; i < HX_FW_PART_ENTRY_LEN; i++)
++		sum += ent[i];
++
++	return sum == 0;
++}
++
++static bool hx_fw_parse_1k_header(struct hx_ts *ts, u32 *cfg_table_off)
+ {
+ 	const struct firmware *fw = ts->fw;
+-	const u8 *table = &fw->data[HX_FW_CFG_TABLE];
++	bool found = false;
++	size_t off;
++
++	if (fw->size <= HX_FW_1K_HEADER_LEN || !hx_fw_1k_entry_valid(fw->data))
++		return false;
++
++	for (off = 0; off < HX_FW_1K_HEADER_LEN; off += HX_FW_PART_ENTRY_LEN) {
++		const u8 *ent = &fw->data[off];
++		u32 map_code, addr;
++
++		if (!hx_fw_1k_entry_valid(ent))
++			continue;
++
++		map_code = get_unaligned_le32(&ent[0]);
++		addr = get_unaligned_le32(&ent[4]);
++		if (map_code == HX_FW_MAP_CFG_TABLE) {
++			*cfg_table_off = addr;
++			found = true;
++		} else if (map_code == HX_FW_MAP_FW_VER) {
++			ts->fw_ver_offset = addr;
++		} else if (map_code == HX_FW_MAP_CFG_VER) {
++			ts->cfg_ver_offset = addr;
++		}
++	}
++
++	return found;
++}
++
++static int hx_fw_parse_partitions(struct hx_ts *ts, u32 table_off)
++{
++	const struct firmware *fw = ts->fw;
++	const u8 *table;
+ 	struct hx_fw_part main, part, max_part = { };
+ 	u32 base = U32_MAX, max = 0, len, off;
+ 	unsigned int num, i;
+ 
++	if (table_off >= fw->size || fw->size - table_off < HX_FW_PART_ENTRY_LEN) {
++		dev_err(&ts->spi->dev, "bad partition table offset 0x%x\n", table_off);
++		return -EINVAL;
++	}
++
++	table = &fw->data[table_off];
+ 	num = table[12];
+-	if (!num || fw->size - HX_FW_CFG_TABLE < num * HX_FW_PART_ENTRY_LEN) {
+-		dev_err(&ts->spi->dev, "bad partition count %u\n", num);
++	if (!num || fw->size - table_off < num * HX_FW_PART_ENTRY_LEN) {
++		dev_err(&ts->spi->dev, "bad partition count %u at 0x%x\n", num, table_off);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -727,12 +785,19 @@
+ static int hx_fw_parse(struct hx_ts *ts)
+ {
+ 	const struct firmware *fw = ts->fw;
++	u32 table_off = HX_FW_CFG_TABLE;
+ 	int ret;
+ 
+ 	ts->fw_partitioned = false;
+-
+-	if (fw->size > HX_FW_CFG_TABLE) {
+-		ret = hx_fw_parse_partitions(ts);
++	ts->fw_ver_offset = 0;
++	ts->cfg_ver_offset = 0;
++
++	if (hx_fw_parse_1k_header(ts, &table_off)) {
++		ret = hx_fw_parse_partitions(ts, table_off);
++		if (ret)
++			return ret;
++	} else if (fw->size > HX_FW_CFG_TABLE) {
++		ret = hx_fw_parse_partitions(ts, HX_FW_CFG_TABLE);
+ 		if (ret)
+ 			return ret;
+ 	} else if (fw->size < HX_FW_FIXED_MIN_LEN) {
+@@ -996,8 +1061,8 @@
+ static void hx_log_fw_version(struct hx_ts *ts)
+ {
+ 	const struct firmware *fw = ts->fw;
+-	u32 fw_off = ts->chip->fw_ver_offset;
+-	u32 cfg_off = ts->chip->cfg_ver_offset;
++	u32 fw_off = ts->fw_ver_offset ?: ts->chip->fw_ver_offset;
++	u32 cfg_off = ts->cfg_ver_offset ?: ts->chip->cfg_ver_offset;
+ 
+ 	if (fw->size <= fw_off + 1 || fw->size <= cfg_off + 1)
+ 		return;

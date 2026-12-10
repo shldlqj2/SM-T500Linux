@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SM-T500 Debian Port <debian-gta4l@local>
+Date: Sun, 6 Dec 2026 21:35:00 +0900
+Subject: [PATCH] arm64: dts: qcom: sm6115-samsung-gta4l: enable eMMC HS400ES and CQE
+
+Cross-checked against the stock SM-T500 boot.img base DTB (qcom,bengal
+sdhci@4744000) and dtbo.img entry 13 (fragment@47), plus EXT_CSD of the
+fitted Samsung DX68MB 32 GB eMMC 5.1 (rev 1.8, device_type=0x57 with
+HS400 support, strobe_support=0x01, cmdq_support=1, depth 16, 64 MiB
+internal cache):
+
+- Wire sdc1_state_on / sdc1_state_off pinctrl (matches stock 16/10/10 mA
+  active drive strengths and sdc1_rclk pull-down identically).
+- Wire vmmc-supply (&pm6125_l24a, 2.96 V, 570 mA max load) and
+  vqmmc-supply (&pm6125_l11a, 1.80 V, 325 mA max load, always-on as in
+  stock qcom,vdd-io-always-on) with regulator-boot-on so the bootloader
+  eMMC rails are never glitched off during RPM probe.
+- Program the exact stock Bengal SDCC1 DLL/DDR HSR tuning constants
+  (qcom,dll-hsr-list = <0xf642c 0 0 0x10800 0x80040850>):
+  qcom,dll-config = <0x000f642c>, qcom,ddr-config = <0x80040850>.
+- Enable DDR/HS200/HS400 1.8V with Enhanced Strobe and Command Queue
+  Engine (supports-cqe; matches stock qcom,sdhci-msm-cqe), plus no-sd
+  and no-sdio for faster probe.
+
+Signed-off-by: SM-T500 Debian Port <debian-gta4l@local>
+---
+--- a/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts
++++ b/arch/arm64/boot/dts/qcom/sm6115-samsung-gta4l.dts
+@@ -445,6 +445,8 @@
+ 			regulator-min-microvolt = <1704000>;
+ 			regulator-max-microvolt = <1952000>;
+ 			regulator-allow-set-load;
++			regulator-boot-on;
++			regulator-always-on;
+ 		};
+ 
+ 		pm6125_l12a: l12 {
+@@ -518,14 +520,32 @@
+ 		};
+ 
+ 		pm6125_l24a: l24 {
+-			regulator-min-microvolt = <2704000>;
+-			regulator-max-microvolt = <3600000>;
++			regulator-min-microvolt = <2960000>;
++			regulator-max-microvolt = <2960000>;
+ 			regulator-allow-set-load;
++			regulator-boot-on;
+ 		};
+ 	};
+ };
+ 
+ &sdhc_1 {
++	pinctrl-0 = <&sdc1_state_on>;
++	pinctrl-1 = <&sdc1_state_off>;
++	pinctrl-names = "default", "sleep";
++
++	vmmc-supply = <&pm6125_l24a>;
++	vqmmc-supply = <&pm6125_l11a>;
++
++	qcom,dll-config = <0x000f642c>;
++	qcom,ddr-config = <0x80040850>;
++
++	mmc-ddr-1_8v;
++	mmc-hs200-1_8v;
++	mmc-hs400-1_8v;
++	mmc-hs400-enhanced-strobe;
++	supports-cqe;
++	no-sdio;
++	no-sd;
+ 	non-removable;
+ 	status = "okay";
+ };

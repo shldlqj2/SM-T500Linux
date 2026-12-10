@@ -1,0 +1,12 @@
+# Daily append-only snapshot backup configuration for SM-T500 microSD storage.
+GTA4L_BACKUP_MOUNT=/mnt/sdcard
+GTA4L_BACKUP_DIR=/mnt/sdcard/backups
+GTA4L_BACKUP_STATE_DIR=/var/lib/gta4l-backup
+GTA4L_BACKUP_HOME=/home/debian
+# Skip backup if fewer than this many MiB are available on the backup filesystem.
+GTA4L_BACKUP_MIN_FREE_MIB=5120
+# Max single SQLite DB size (MiB) for in-memory WAL-safe .backup() serialization.
+GTA4L_BACKUP_SQLITE_MAX_MIB=128
+# Advisory warning thresholds (append-only; old snapshots are never auto-deleted).
+GTA4L_BACKUP_WARN_COUNT=60
+GTA4L_BACKUP_WARN_MIB=2048

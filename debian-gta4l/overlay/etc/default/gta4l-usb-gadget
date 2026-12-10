@@ -1,0 +1,4 @@
+# USB rescue Ethernet gadget protocol:
+# - ncm: Windows 11 / macOS / Linux inbox CDC NCM driver (plug-and-play)
+# - rndis: legacy Windows RNDIS fallback
+GTA4L_USB_PROTOCOL=ncm

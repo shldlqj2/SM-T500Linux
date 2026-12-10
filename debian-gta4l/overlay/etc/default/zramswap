@@ -1,0 +1,5 @@
+# Ultra-low-latency LZ4 ZRAM (benchmarked 3.3x faster write, 2.7x faster read vs zstd on SM6115).
+# 3072 MiB allocates 0 B until used and expands effective memory capacity on 2.68 GiB RAM.
+ALGO=lz4
+SIZE=3072
+PRIORITY=100

@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+
+UID_NUM="$(id -u)"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_NUM}"
+STATE_FILE="$RUNTIME_DIR/gta4l-osk.visible"
+
+if [ -x /usr/local/bin/wvkbd-gta4l ]; then
+    WVKBD_BIN="/usr/local/bin/wvkbd-gta4l"
+    WVKBD_PROC="wvkbd-gta4l"
+else
+    WVKBD_BIN="/usr/bin/wvkbd-mobintl"
+    WVKBD_PROC="wvkbd-mobintl"
+fi
+WVKBD_ARGS="--hidden -H 420 -L 280 --fn \"Noto Sans CJK KR 18\""
+
+ensure_running() {
+    if ! pgrep -u "$UID_NUM" -x "$WVKBD_PROC" >/dev/null 2>&1; then
+        nohup "$WVKBD_BIN" --hidden -H 420 -L 280 --fn "Noto Sans CJK KR 18" >/dev/null 2>&1 </dev/null &
+        printf '0\n' > "$STATE_FILE"
+        sleep 0.25
+    fi
+}
+
+is_visible() {
+    pgrep -u "$UID_NUM" -x "$WVKBD_PROC" >/dev/null 2>&1 || return 1
+    [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE" 2>/dev/null || printf 0)" = "1" ]
+}
+
+show_osk() {
+    ensure_running
+    pkill -USR2 -u "$UID_NUM" -x "$WVKBD_PROC" 2>/dev/null || true
+    printf '1\n' > "$STATE_FILE"
+}
+
+hide_osk() {
+    if pgrep -u "$UID_NUM" -x "$WVKBD_PROC" >/dev/null 2>&1; then
+        pkill -USR1 -u "$UID_NUM" -x "$WVKBD_PROC" 2>/dev/null || true
+    fi
+    printf '0\n' > "$STATE_FILE"
+}
+
+case "${1:-toggle}" in
+    init)
+        ensure_running
+        printf '0\n' > "$STATE_FILE"
+        ;;
+    show)
+        show_osk
+        ;;
+    hide)
+        hide_osk
+        ;;
+    toggle)
+        if is_visible; then
+            hide_osk
+        else
+            show_osk
+        fi
+        ;;
+    is-visible)
+        is_visible
+        ;;
+    hide-or-iconify)
+        if is_visible; then
+            hide_osk
+        else
+            wtype -M logo -k Down -m logo >/dev/null 2>&1 || true
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {init|show|hide|toggle|is-visible|hide-or-iconify}" >&2
+        exit 2
+        ;;
+esac

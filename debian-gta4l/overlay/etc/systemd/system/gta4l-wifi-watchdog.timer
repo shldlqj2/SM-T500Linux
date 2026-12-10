@@ -1,0 +1,11 @@
+[Unit]
+Description=Check SM-T500 Wi-Fi gateway every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=gta4l-wifi-watchdog.service
+
+[Install]
+WantedBy=timers.target

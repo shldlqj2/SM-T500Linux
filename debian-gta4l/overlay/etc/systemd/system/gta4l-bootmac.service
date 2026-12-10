@@ -1,0 +1,11 @@
+[Unit]
+Description=Derive a stable MAC address for the onboard WCN3990 Wi-Fi adapter
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/gta4l-bootmac wifi
+
+[Install]
+WantedBy=multi-user.target

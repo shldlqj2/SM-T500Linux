@@ -1,0 +1,7 @@
+[Unit]
+Description=Fill in the public Bluetooth address on %I if missing
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/gta4l-bootmac bluetooth %I

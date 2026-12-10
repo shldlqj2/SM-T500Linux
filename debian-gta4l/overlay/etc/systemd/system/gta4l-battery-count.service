@@ -1,0 +1,14 @@
+[Unit]
+Description=Preserve QGauge learned battery capacity and charge
+ConditionPathIsDirectory=/sys/class/power_supply/qcom-qg-battery
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StateDirectory=gta4l-battery
+ExecStart=/usr/local/libexec/gta4l-battery-count restore
+ExecStop=/usr/local/libexec/gta4l-battery-count save
+
+[Install]
+WantedBy=multi-user.target

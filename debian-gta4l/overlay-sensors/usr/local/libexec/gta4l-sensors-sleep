@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+state=/run/gta4l-sensors-sleep/active-units
+case "$1" in
+    suspend)
+        # Save which services were active so resume preserves the tested setup.
+        set --
+        for unit in hexagonrpcd-adsp-rootpd.service hexagonrpcd-adsp-sensorspd.service iio-sensor-proxy.service; do
+            if systemctl is-active --quiet "$unit"; then
+                set -- "$@" "$unit"
+            fi
+        done
+        printf '%s\n' "$@" > "$state"
+        if [ "$#" -gt 0 ]; then
+            systemctl stop "$@"
+            sleep 1
+        fi
+        ;;
+    resume)
+        set --
+        while IFS= read -r unit; do
+            [ -z "$unit" ] || set -- "$@" "$unit"
+        done < "$state"
+        if [ "$#" -gt 0 ]; then
+            systemctl --no-block start "$@"
+        fi
+        ;;
+    *) exit 2 ;;
+esac

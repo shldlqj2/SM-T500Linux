@@ -1,0 +1,4 @@
+# Calibrated for SM-T500 Himax HX83102E & Novatek NT36523 (180-deg inverted panel mount).
+# Works with Labwc <touch mapToOutput="DSI-1" .../> for any wlr-randr transform (90/270/normal).
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="Himax HX83102E Touchscreen", ENV{LIBINPUT_CALIBRATION_MATRIX}="-1 0 1 0 -1 1"
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="Novatek NT36523 Touchscreen", ENV{LIBINPUT_CALIBRATION_MATRIX}="-1 0 1 0 -1 1"

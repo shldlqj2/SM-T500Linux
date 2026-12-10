@@ -1,0 +1,81 @@
+* {
+  font-family: "Noto Sans CJK KR", "Noto Sans", sans-serif;
+  font-size: 14px;
+}
+
+window#waybar {
+  background: #152031;
+  color: #f4f7ff;
+}
+
+#custom-launcher, #custom-terminal, #custom-osk, #custom-ime, #custom-bt, #custom-bright-down, #custom-bright-up, #custom-screen-off, #network, #wireplumber, #battery, #clock {
+  padding: 0 11px;
+}
+
+#custom-launcher, #custom-terminal, #custom-osk, #custom-ime, #custom-bt, #custom-bright-down, #custom-bright-up, #custom-screen-off {
+  background: #243654;
+  border-radius: 7px;
+  margin: 4px 0 4px 4px;
+}
+
+#custom-ime.hangul {
+  background: #2b6cb0;
+  color: #ffffff;
+  font-weight: bold;
+}
+
+#taskbar button {
+  background: #1d2d46;
+  color: #cbd5e1;
+  border-radius: 7px;
+  padding: 0 10px;
+  margin: 4px 3px;
+}
+
+#taskbar button.active {
+  background: #2e5984;
+  color: #ffffff;
+  font-weight: bold;
+}
+
+#taskbar button.minimized {
+  background: #182334;
+  color: #8a9bb5;
+}
+
+#clock {
+  font-weight: bold;
+}
+
+#battery.charging {
+  background: #1e6f43;
+  color: #ffffff;
+  font-weight: bold;
+  border-radius: 7px;
+  margin: 4px 2px;
+}
+
+#battery.plugged, #battery.not-charging {
+  background: #2a4d73;
+  color: #ffe08a;
+  font-weight: bold;
+  border-radius: 7px;
+  margin: 4px 2px;
+}
+
+#battery.full {
+  background: #1f6f78;
+  color: #ffffff;
+  font-weight: bold;
+  border-radius: 7px;
+  margin: 4px 2px;
+}
+
+#battery.warning {
+  color: #ffce78;
+}
+
+#battery.critical {
+  color: #ff9a9a;
+  font-weight: bold;
+}

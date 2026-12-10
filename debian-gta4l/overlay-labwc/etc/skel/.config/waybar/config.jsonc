@@ -1,0 +1,92 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 44,
+  "spacing": 6,
+  "modules-left": ["custom/launcher", "custom/terminal", "custom/osk", "custom/ime"],
+  "modules-center": ["wlr/taskbar"],
+  "modules-right": ["custom/bt", "custom/bright-down", "custom/bright-up", "custom/screen-off", "network", "wireplumber", "battery", "clock"],
+  "wlr/taskbar": {
+    "format": "{icon} {title:.14}",
+    "icon-size": 18,
+    "tooltip-format": "{title}",
+    "on-click": "minimize-raise",
+    "on-click-middle": "close",
+    "on-click-right": "close",
+    "ignore-list": ["wvkbd-gta4l", "wvkbd-mobintl"]
+  },
+  "custom/launcher": {
+    "format": "Apps",
+    "on-click": "fuzzel",
+    "tooltip-format": "Open application launcher"
+  },
+  "custom/terminal": {
+    "format": "Term",
+    "on-click": "foot",
+    "tooltip-format": "Open Foot terminal"
+  },
+  "custom/osk": {
+    "format": "키보드",
+    "on-click": "gta4l-osk toggle",
+    "tooltip-format": "화상 키보드 열기/닫기 (3손가락 탭)"
+  },
+  "custom/ime": {
+    "exec": "gta4l-ime status",
+    "return-type": "json",
+    "interval": 10,
+    "signal": 8,
+    "on-click": "gta4l-ime toggle"
+  },
+  "custom/bt": {
+    "format": "BT",
+    "on-click": "blueman-manager",
+    "tooltip-format": "Open Bluetooth Manager"
+  },
+  "custom/bright-down": {
+    "format": "Br-",
+    "on-click": "brightnessctl --class=backlight --device=5e94000.dsi.0 --min-value=45 set 10%-",
+    "tooltip-format": "Decrease brightness"
+  },
+  "custom/bright-up": {
+    "format": "Br+",
+    "on-click": "brightnessctl --class=backlight --device=5e94000.dsi.0 --min-value=45 set +10%",
+    "tooltip-format": "Increase brightness"
+  },
+  "custom/screen-off": {
+    "format": "⏾",
+    "on-click": "gta4l-screen off",
+    "tooltip-format": "화면만 끄기 (Docker/SSH 계속 실행)"
+  },
+  "network": {
+    "interface": "wl*",
+    "format-wifi": "Wi-Fi {signalStrength}%",
+    "format-disconnected": "Wi-Fi off",
+    "tooltip-format-wifi": "{essid} ({ipaddr})"
+  },
+  "wireplumber": {
+    "format": "Vol {volume}%",
+    "format-muted": "Muted",
+    "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+    "scroll-step": 5,
+    "max-volume": 100
+  },
+  "battery": {
+    "bat": "qcom-qg-battery",
+    "interval": 5,
+    "states": { "warning": 20, "critical": 10 },
+    "format": "배터리 {capacity}%",
+    "format-charging": "충전 {capacity}% +{power:.1f}W",
+    "format-not-charging": "USB {capacity}% 저속",
+    "format-plugged": "전원 {capacity}%",
+    "format-full": "완충 {capacity}%",
+    "tooltip-format": "방전 중 · {capacity}% · {power:.1f}W\n{timeTo}",
+    "tooltip-format-charging": "충전 중 · {capacity}% · +{power:.1f}W\n{timeTo}",
+    "tooltip-format-not-charging": "USB 전원 연결됨 (저속/유지 · {power:.1f}W)\n고속/벽면 충전기 사용 시 빠르게 충전됩니다",
+    "tooltip-format-plugged": "전원 연결됨 · {capacity}%",
+    "tooltip-format-full": "완충됨 · {capacity}%"
+  },
+  "clock": {
+    "format": "{:%H:%M}",
+    "tooltip-format": "{:%A, %d %B %Y}"
+  }
+}
